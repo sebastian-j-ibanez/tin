@@ -6,6 +6,8 @@ A Remote Desktop GUI for `FreeRDP` on Linux.
 
 Intended to be a convenient wrapper around `FreeRDP` without needing the terminal.
 
+![Tin’s Network tab showing the profile sidebar, remote server, RD Gateway, and session routing settings](assets/tin-ui.png)
+
 ## Dependencies
 
 Install on Arch/CachyOS:
