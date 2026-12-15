@@ -2,15 +2,48 @@
   <img src="assets/tin.gif" alt="tin" width="264" height="120">
 </h1>
 
-A virtual desktop launcher for `FreeRDP` on Linux. Intended to be a convenient way of using `FreeRDP` without opening the terminal.
+A Remote Desktop GUI for `FreeRDP` on Linux.
 
-## Run
+Intended to be a convenient wrapper around `FreeRDP` without needing the terminal.
 
-Requires Rust, the native libraries needed by GPUI's Linux backends, and `xfreerdp3` on `PATH`.
+## Dependencies
+
+Install on Arch/CachyOS:
 
 ```sh
-cargo run
+sudo pacman -S --needed base-devel rustup freerdp fontconfig libxkbcommon-x11 vulkan-icd-loader xdg-desktop-portal
+rustup default stable
 ```
+
+## Build & Install
+
+> Make sure `~/.local/bin` is on your desktop session’s `PATH`.
+
+1. Clone repo.
+
+```sh
+git clone https://github.com/sebastian-j-ibanez/tin.git
+cd tin
+```
+
+2. Build and install.
+
+```sh
+make build
+make install PREFIX="$HOME/.local"
+```
+
+## Uninstall
+
+Run this from the project directory.
+
+```sh
+make uninstall PREFIX="$HOME/.local"
+```
+
+Use the same `PREFIX` and `DESTDIR` you used for installation.
+
+For a system-wide install under the default `/usr/local`, run `sudo make uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
 
 ## Features & Settings
 

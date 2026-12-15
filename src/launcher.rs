@@ -29,6 +29,15 @@ impl LauncherFont {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconColor {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 // Older launcher.json files stored a boolean named system_font.
 fn read_font<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<LauncherFont, D::Error> {
     #[derive(Deserialize)]
@@ -50,6 +59,8 @@ pub struct Settings {
     pub launcher_font: LauncherFont,
     #[serde(default)]
     pub theme: crate::theme::Theme,
+    #[serde(default)]
+    pub icon_color: IconColor,
 }
 
 impl gpui::Global for Settings {}
@@ -204,9 +215,12 @@ mod tests {
         let mut settings = Settings::load_from(&file, mono).unwrap();
         assert_eq!(settings.theme, crate::theme::Theme::Dark);
         assert_eq!(settings.launcher_font, LauncherFont::System);
+        assert_eq!(settings.icon_color, IconColor::System);
+        settings.icon_color = IconColor::Dark;
         settings.theme = crate::theme::Theme::Light;
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file, mono).unwrap(), settings);
+        settings.icon_color = IconColor::Light;
         settings.theme = crate::theme::Theme::System;
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file, mono).unwrap(), settings);

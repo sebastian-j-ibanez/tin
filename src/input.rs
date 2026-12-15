@@ -88,7 +88,7 @@ impl TextInput {
         cx.notify();
     }
 
-    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.reset(window, cx);
     }
 

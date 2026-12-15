@@ -120,7 +120,10 @@ fn visible_edges(points: &[[f32; 2]; VERTICES.len()]) -> BTreeMap<(usize, usize)
 
 fn paint_nugget(turn: f32, origin: Point<Pixels>, color: u32, window: &mut Window) {
     let projected = project(turn);
-    let points = projected.map(|[x, y]| origin + point(px(x), px(y)));
+    // Scale the 34px mesh about its center within the existing 44px slot.
+    let center = origin + point(px(22.), px(22.));
+    let scale = 40. / 34.;
+    let points = projected.map(|[x, y]| center + point(px(x - 22.), px(y - 22.)) * scale);
     let mut outline = PathBuilder::stroke(px(1.35));
     let mut facets = PathBuilder::stroke(px(1.));
     for ((a, b), count) in visible_edges(&projected) {

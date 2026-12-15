@@ -12,7 +12,7 @@ use crate::{
 };
 
 use crate::{
-    launcher::{LauncherFont, Settings},
+    launcher::{IconColor, LauncherFont, Settings},
     theme::{Palette, Theme, palette},
 };
 
@@ -734,6 +734,17 @@ impl Tin {
                     (Theme::Light, "Light"),
                 ],
                 |this, theme, cx| this.update_launcher(cx, |settings| settings.theme = theme),
+                cx,
+            ))
+            .child(choices(
+                "Taskbar and tray icon",
+                settings.icon_color,
+                [
+                    (IconColor::System, "System Default"),
+                    (IconColor::Light, "Light"),
+                    (IconColor::Dark, "Dark"),
+                ],
+                |this, color, cx| this.update_launcher(cx, |settings| settings.icon_color = color),
                 cx,
             ))
             .child(choices(

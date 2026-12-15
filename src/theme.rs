@@ -84,7 +84,7 @@ pub fn palette(cx: &gpui::App) -> &'static Palette {
 }
 
 impl Theme {
-    fn is_dark(self, appearance: WindowAppearance) -> bool {
+    pub(crate) fn is_dark(self, appearance: WindowAppearance) -> bool {
         match self {
             Self::System => matches!(
                 appearance,

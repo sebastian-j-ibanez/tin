@@ -13,6 +13,7 @@ mod profiles_ui;
 mod rdp;
 mod system_font;
 mod theme;
+mod tray;
 mod ui;
 mod workflow;
 use workflow::{NameEdit, NameEditKind, PendingAction, Snapshot};
@@ -72,6 +73,7 @@ struct Tin {
     pending_action: Option<PendingAction>,
     dialog_busy: bool,
     close_approved: bool,
+    tray_available: bool,
     import_warnings: Vec<String>,
     _input_observers: Vec<gpui::Subscription>,
     active_tab: ui::SettingsTab,
@@ -185,6 +187,7 @@ impl Tin {
             pending_action: None,
             dialog_busy: false,
             close_approved: false,
+            tray_available: false,
             import_warnings: vec![],
             _input_observers: vec![],
             active_tab,
@@ -309,6 +312,10 @@ impl Tin {
     }
 
     fn connect(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_session(Some(window), cx);
+    }
+
+    fn start_session(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.session.is_some()
             || self.credentials_busy()
             || self.dialog_busy
@@ -331,14 +338,22 @@ impl Tin {
             self.gateway_password.read(cx).value()
         };
         if password.is_empty() || (!profile.gateway.is_empty() && gateway_password.is_empty()) {
-            self.select_tab(ui::SettingsTab::Credentials, window, cx);
+            if let Some(window) = window {
+                self.select_tab(ui::SettingsTab::Credentials, window, cx);
+            } else {
+                self.active_tab = ui::SettingsTab::Credentials;
+            }
             self.status = "Enter both passwords, or use the same password for the gateway.".into();
             self.is_error = true;
             cx.notify();
             return;
         }
         if !profile.gateway.is_empty() && gateway_password.contains(',') {
-            self.select_tab(ui::SettingsTab::Credentials, window, cx);
+            if let Some(window) = window {
+                self.select_tab(ui::SettingsTab::Credentials, window, cx);
+            } else {
+                self.active_tab = ui::SettingsTab::Credentials;
+            }
             self.status = "Gateway passwords containing commas are not supported yet.".into();
             self.is_error = true;
             cx.notify();
@@ -346,10 +361,12 @@ impl Tin {
         }
 
         if !self.remember_password {
-            self.password
-                .update(cx, |input, cx| input.clear(window, cx));
-            self.gateway_password
-                .update(cx, |input, cx| input.clear(window, cx));
+            for input in [&self.password, &self.gateway_password] {
+                input.update(cx, |input, cx| match window.as_deref() {
+                    Some(window) => input.clear(window, cx),
+                    None => input.set_value(String::new(), cx),
+                });
+            }
         }
         self.status.clear();
         self.is_error = false;
@@ -507,15 +524,22 @@ fn main() {
             KeyBinding::new("escape", CancelName, Some("ProfileName")),
             KeyBinding::new("escape", CancelName, Some("Tin")),
         ]);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        let view = cx.new(Tin::new);
+        cx.spawn(async move |cx| tray::run(view, cx).await).detach();
+    });
+}
+
+async fn open_launcher(
+    view: Entity<Tin>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<gpui::WindowHandle<Tin>> {
+    let window = cx.update(|cx| {
+        let tone = tray::Tone::current(cx);
         let bounds = Bounds::centered(None, size(px(980.), px(740.)), cx);
-        let window = cx.open_window(
+        cx.open_window(
             WindowOptions {
+                app_id: Some(tone.app_id().into()),
+                icon: Some(Arc::new(tone.icon(128))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(780.), px(620.))),
                 titlebar: Some(gpui::TitlebarOptions {
@@ -524,8 +548,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(Tin::new);
+            move |window, cx| {
                 window
                     .observe_window_appearance(|window, cx| {
                         if cx.global::<launcher::Settings>().theme == theme::Theme::System {
@@ -535,31 +558,42 @@ fn main() {
                     .detach();
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    weak.update(cx, |view, cx| view.request_close(window, cx))
-                        .unwrap_or(true)
+                    weak.update(cx, |view, cx| {
+                        view.tray_available || view.request_close(window, cx)
+                    })
+                    .unwrap_or(true)
                 });
                 view
             },
-        );
-        cx.spawn(async move |cx| match window.await {
-            Ok(window) => {
-                let _ = window.update(cx, |view, window, cx| {
-                    let input = if view.server.read(cx).value().is_empty() {
-                        &view.server
-                    } else {
-                        &view.password
-                    };
-                    window.focus(&input.focus_handle(cx), cx);
-                });
-                cx.update(|cx| cx.activate(true));
-            }
-            Err(error) => {
-                eprintln!("Could not open tin: {error}");
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
+        )
     });
+    match window.await {
+        Ok(window) => {
+            let _ = window.update(cx, |view, window, cx| {
+                let focus = if view.confirming_delete() {
+                    view.pending_focus[0].clone()
+                } else if view.pending_action.is_some() {
+                    view.pending_focus[2].clone()
+                } else if view.name_edit.is_some() {
+                    view.name_input.focus_handle(cx)
+                } else {
+                    match view.active_tab {
+                        ui::SettingsTab::Network => view.server.focus_handle(cx),
+                        ui::SettingsTab::Credentials => view.password.focus_handle(cx),
+                        _ => view.focus_handle.clone(),
+                    }
+                };
+                window.focus(&focus, cx);
+            });
+            cx.update(|cx| cx.activate(true));
+            Some(window)
+        }
+        Err(error) => {
+            eprintln!("Could not open tin: {error}");
+            cx.update(|cx| cx.quit());
+            None
+        }
+    }
 }
 
 #[cfg(test)]

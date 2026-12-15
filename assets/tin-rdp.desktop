@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=tin
+GenericName=Remote Desktop Launcher
+Comment=Connect to remote desktops using FreeRDP
+Exec=tin-rdp
+Icon=tin-rdp
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=tin-rdp
