@@ -1,0 +1,14 @@
+[package]
+name = "tin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+unicode-segmentation = "1.12"
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
+raw-window-handle = "0.6.2"
+url = "2.5.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

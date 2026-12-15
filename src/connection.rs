@@ -1,0 +1,530 @@
+//! Nonsecret profile storage and a stdin-only FreeRDP launcher.
+//!
+//! Uses `/args-from:stdin` and `/gateway:...,p:...` as documented by the
+//! installed xfreerdp3(1) manual. A successful `connect` means the process was
+//! started and its options written, not that authentication succeeded.
+
+use crate::desktop::Desktop;
+use std::env;
+use std::fs;
+#[cfg(test)]
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const HEADER: &str = "tin-profile-v1";
+const DEFAULT_LOAD_BALANCE_INFO: &str = "tsv://MS Terminal Services Plugin.1.Standard";
+#[cfg(test)]
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Only nonsecret settings are stored here. Passwords are supplied to `connect`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub desktop: Desktop,
+    pub server: String,
+    /// May include a domain prefix, for example `DOMAIN\user`.
+    pub username: String,
+    pub gateway: String,
+    pub gateway_username: String,
+    /// Optional: leave empty when the gateway account does not need a domain.
+    pub gateway_domain: String,
+    pub load_balance_info: String,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            desktop: Desktop::default(),
+            server: String::new(),
+            username: String::new(),
+            gateway: String::new(),
+            gateway_username: String::new(),
+            gateway_domain: String::new(),
+            load_balance_info: DEFAULT_LOAD_BALANCE_INFO.into(),
+        }
+    }
+}
+
+impl Profile {
+    /// Load `$XDG_CONFIG_HOME/tin/profile.conf`, falling back to
+    /// `$HOME/.config/tin/profile.conf`. An absent file returns defaults.
+    /// Incomplete profiles may be loaded/saved; call `validate` before connecting.
+    pub fn load() -> Result<Self, String> {
+        Self::load_from(&profile_path()?)
+    }
+
+    /// Check required connection fields and reject option/line injection.
+    /// Empty load-balance info disables that option; the domain is optional.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_values()?;
+        for (name, value) in [("Server", &self.server), ("Username", &self.username)] {
+            if value.trim().is_empty() {
+                return Err(format!("{name} is required"));
+            }
+        }
+        if !self.gateway.is_empty() && self.gateway_username.trim().is_empty() {
+            return Err("Gateway username is required".into());
+        }
+        Ok(())
+    }
+
+    fn fields(&self) -> [(&str, &str); 6] {
+        [
+            ("server", &self.server),
+            ("username", &self.username),
+            ("gateway", &self.gateway),
+            ("gateway_username", &self.gateway_username),
+            ("gateway_domain", &self.gateway_domain),
+            ("load_balance_info", &self.load_balance_info),
+        ]
+    }
+
+    fn validate_values(&self) -> Result<(), String> {
+        self.desktop.validate()?;
+        for (_, value) in self.fields() {
+            validate_line(value)?;
+        }
+        // These three values are embedded in FreeRDP's composite gateway option.
+        if [&self.gateway, &self.gateway_username, &self.gateway_domain]
+            .iter()
+            .any(|value| value.contains(','))
+        {
+            return Err("Gateway settings must not contain commas".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self) -> Result<String, String> {
+        self.validate_values()?;
+        let mut text = format!("{HEADER}\n");
+        for (name, value) in self.fields() {
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
+        if self.desktop != Desktop::default() {
+            text.push_str("desktop=");
+            text.push_str(
+                &serde_json::to_string(&self.desktop)
+                    .map_err(|_| "Could not encode desktop settings")?,
+            );
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    pub(crate) fn decode(text: &str) -> Result<Self, String> {
+        // Split on LF explicitly: `lines()` would silently strip an injected CR.
+        let mut lines = text.split_terminator('\n');
+        if lines.next() != Some(HEADER) {
+            return Err("Unsupported profile format".into());
+        }
+        let mut profile = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        for line in lines {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| "Invalid profile format".to_string())?;
+            if !seen.insert(key) {
+                return Err("Duplicate profile field".into());
+            }
+            let target = match key {
+                "desktop" => {
+                    validate_line(value)?;
+                    profile.desktop =
+                        serde_json::from_str(value).map_err(|_| "Invalid desktop settings")?;
+                    continue;
+                }
+                "server" => &mut profile.server,
+                "username" => &mut profile.username,
+                "gateway" => &mut profile.gateway,
+                "gateway_username" => &mut profile.gateway_username,
+                "gateway_domain" => &mut profile.gateway_domain,
+                "load_balance_info" => &mut profile.load_balance_info,
+                _ => return Err("Unknown profile field".into()),
+            };
+            *target = value.into();
+        }
+        profile.validate_values()?;
+        Ok(profile)
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::decode(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(format!("Could not read profile: {error}")),
+        }
+    }
+
+    #[cfg(test)]
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        let text = self.encode()?;
+        let directory = path.parent().ok_or("Invalid profile location")?;
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("Could not create profile directory: {error}"))?;
+        // A sibling temporary file keeps rename atomic on the same filesystem.
+        // create_new avoids following an existing temporary file or symlink.
+        for _ in 0..32 {
+            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let temporary = directory.join(format!(".profile-{}-{id}.tmp", std::process::id()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&temporary) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("Could not create profile file: {error}")),
+            };
+            let result = (|| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&temporary, path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            return result.map_err(|error| format!("Could not save profile: {error}"));
+        }
+        Err("Could not allocate a temporary profile file".into())
+    }
+}
+
+pub(crate) fn profile_path() -> Result<PathBuf, String> {
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    config_path(xdg.as_deref(), home.as_deref())
+}
+
+fn config_path(xdg: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, String> {
+    // XDG requires absolute paths; ignore empty or relative values.
+    let base = if let Some(path) = xdg.filter(|path| path.is_absolute()) {
+        path.to_path_buf()
+    } else if let Some(path) = home.filter(|path| path.is_absolute()) {
+        path.join(".config")
+    } else {
+        return Err("An absolute XDG_CONFIG_HOME or HOME is required".into());
+    };
+    Ok(base.join("tin/profile.conf"))
+}
+
+fn validate_line(value: &str) -> Result<(), String> {
+    if value.contains(['\n', '\r', '\0']) {
+        // Never interpolate the offending value: it may be a password.
+        Err("Connection values must not contain newline, carriage return, or NUL".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn connection_options(
+    profile: &Profile,
+    password: &str,
+    gateway_password: &str,
+) -> Result<Vec<String>, String> {
+    profile.validate()?;
+    validate_line(password)?;
+    validate_line(gateway_password)?;
+    // The local manual doesn't document escaping composite-option delimiters.
+    if !profile.gateway.is_empty() && gateway_password.contains(',') {
+        return Err("Gateway passwords containing commas are not supported yet".into());
+    }
+    let mut options = vec![
+        format!("/v:{}", profile.server),
+        format!("/u:{}", profile.username),
+        format!("/p:{password}"),
+    ];
+    if !profile.gateway.is_empty() {
+        options.push(format!(
+            "/gateway:g:{},u:{},d:{},type:rpc,p:{gateway_password}",
+            profile.gateway, profile.gateway_username, profile.gateway_domain
+        ));
+    }
+    if !profile.load_balance_info.is_empty() {
+        options.push(format!("/load-balance-info:{}", profile.load_balance_info));
+    }
+    profile.desktop.append_options(&mut options);
+    Ok(options)
+}
+
+/// Spawn without a shell, passing all settings (including passwords) through a
+/// pipe, never argv or a file. Output is discarded and certificate validation is
+/// left at FreeRDP's default. The caller owns/reaps the returned child and should
+/// monitor its exit status; stdin is already closed, so interactive prompts are
+/// unavailable. Secrets remain in process memory and are not securely zeroized.
+pub fn connect(
+    profile: Profile,
+    password: String,
+    gateway_password: String,
+) -> Result<Child, String> {
+    let options = connection_options(&profile, &password, &gateway_password)?;
+    let mut child = Command::new("xfreerdp3")
+        .arg("/args-from:stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not start FreeRDP: {error}"))?;
+    let result = (|| -> io::Result<()> {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "FreeRDP input is unavailable")
+        })?;
+        for option in &options {
+            stdin.write_all(option.as_bytes())?;
+            stdin.write_all(b"\n")?;
+        }
+        // Drop closes the pipe on success and on every error path.
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Could not send FreeRDP options: {error}"));
+    }
+    Ok(child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            server: "server:3389".into(),
+            username: r"DOMAIN\user".into(),
+            gateway: "gateway:443".into(),
+            gateway_username: "user".into(),
+            gateway_domain: "domain".into(),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn desktop_preferences_round_trip_and_control_session_options() {
+        use crate::desktop::{Audio, DesktopSize};
+        let mut p = profile();
+        let legacy = p.encode().unwrap();
+        assert!(!legacy.contains("desktop="));
+        assert_eq!(
+            Profile::decode(&legacy).unwrap().desktop,
+            Desktop::default()
+        );
+        p.desktop = Desktop {
+            dynamic: false,
+            size: DesktopSize::Pixels(1920, 1080),
+            scale: Some(125),
+            audio: Audio::Remote,
+            clipboard: false,
+            ..Desktop::default()
+        };
+        let restored = Profile::decode(&p.encode().unwrap()).unwrap();
+        assert_eq!(restored, p);
+        let options = connection_options(&restored, "", "").unwrap();
+        assert!(
+            options.ends_with(
+                &[
+                    "-clipboard",
+                    "-dynamic-resolution",
+                    "/size:1920x1080",
+                    "/scale-desktop:125",
+                    "/audio-mode:1"
+                ]
+                .map(String::from)
+            )
+        );
+        p.desktop.size = DesktopSize::Percent(75);
+        p.desktop.audio = Audio::Off;
+        let options = connection_options(&p, "", "").unwrap();
+        assert!(options.contains(&"/size:75%".into()));
+        assert!(options.contains(&"/audio-mode:2".into()));
+        p.desktop.scale = Some(99);
+        assert!(p.encode().is_err());
+        p.desktop.scale = None;
+        p.desktop.size = DesktopSize::Pixels(0, 1080);
+        assert!(connection_options(&p, "", "").is_err());
+    }
+
+    #[test]
+    fn defaults_and_required_fields() {
+        let defaults = Profile::default();
+        assert_eq!(defaults.load_balance_info, DEFAULT_LOAD_BALANCE_INFO);
+        assert!(defaults.validate().is_err());
+        assert!(profile().validate().is_ok());
+        for index in [0, 1, 3] {
+            let mut p = profile();
+            match index {
+                0 => p.server = " ".into(),
+                1 => p.username.clear(),
+                2 => p.gateway.clear(),
+                _ => p.gateway_username.clear(),
+            }
+            assert!(p.validate().is_err());
+        }
+        let mut p = profile();
+        p.gateway_domain.clear();
+        p.load_balance_info.clear();
+        assert!(p.validate().is_ok());
+        assert!(
+            !connection_options(&p, "", "")
+                .unwrap()
+                .iter()
+                .any(|option| option.starts_with("/load-balance-info:"))
+        );
+    }
+
+    #[test]
+    fn direct_connection_omits_gateway_and_allows_remote_password_commas() {
+        let p = Profile {
+            server: "host:3389".into(),
+            username: "user".into(),
+            load_balance_info: String::new(),
+            ..Default::default()
+        };
+        assert!(p.validate().is_ok());
+        let options = connection_options(&p, "remote,password", "").unwrap();
+        assert!(!options.iter().any(|arg| arg.starts_with("/gateway:")));
+        assert!(options.contains(&"/p:remote,password".into()));
+    }
+
+    #[test]
+    fn rejects_injection_in_every_field_and_secret() {
+        for invalid in ["\n", "\r", "\0"] {
+            for index in 0..6 {
+                let mut p = profile();
+                let fields = [
+                    &mut p.server,
+                    &mut p.username,
+                    &mut p.gateway,
+                    &mut p.gateway_username,
+                    &mut p.gateway_domain,
+                    &mut p.load_balance_info,
+                ];
+                fields.into_iter().nth(index).unwrap().push_str(invalid);
+                assert!(p.validate().is_err());
+                assert!(p.encode().is_err());
+            }
+            for (password, gateway_password) in [(invalid, "ok"), ("ok", invalid)] {
+                let error = connection_options(&profile(), password, gateway_password).unwrap_err();
+                assert!(!error.contains(invalid));
+            }
+        }
+        for index in 0..3 {
+            let mut p = profile();
+            [
+                &mut p.gateway,
+                &mut p.gateway_username,
+                &mut p.gateway_domain,
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap()
+            .push_str(",p:injected");
+            assert!(p.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn options_match_alias_and_use_documented_gateway_password() {
+        let options =
+            connection_options(&profile(), "secret,one", "secret:two with spaces").unwrap();
+        assert_eq!(
+            options,
+            vec![
+                "/v:server:3389",
+                r"/u:DOMAIN\user",
+                "/p:secret,one",
+                "/gateway:g:gateway:443,u:user,d:domain,type:rpc,p:secret:two with spaces",
+                "/load-balance-info:tsv://MS Terminal Services Plugin.1.Standard",
+                "+clipboard",
+                "+dynamic-resolution",
+                "/size:100%",
+                "/audio-mode:0",
+            ]
+        );
+        assert!(!options.iter().any(|option| option.starts_with("/cert:")));
+        let error = connection_options(&profile(), "ok", "secret,two").unwrap_err();
+        assert!(error.contains("commas"));
+        assert!(!error.contains("secret,two"));
+    }
+
+    #[test]
+    fn format_round_trip_and_malformed_data() {
+        let mut p = profile();
+        p.username = "  DOMAIN\\user=name ☃  ".into();
+        assert_eq!(Profile::decode(&p.encode().unwrap()).unwrap(), p);
+        assert_eq!(
+            Profile::decode(&Profile::default().encode().unwrap()).unwrap(),
+            Profile::default()
+        );
+        for text in [
+            "",
+            "tin-profile-v2\n",
+            "tin-profile-v1\nbroken\n",
+            "tin-profile-v1\npassword=secret\n",
+            "tin-profile-v1\nserver=a\nserver=b\n",
+            "tin-profile-v1\nserver=a\r\n",
+            "tin-profile-v1\nserver=a\0\n",
+        ] {
+            assert!(Profile::decode(text).is_err());
+        }
+    }
+
+    #[test]
+    fn config_locations() {
+        assert_eq!(
+            config_path(Some(Path::new("/xdg")), Some(Path::new("/home/u"))).unwrap(),
+            Path::new("/xdg/tin/profile.conf")
+        );
+        for xdg in [None, Some(Path::new("")), Some(Path::new("relative"))] {
+            assert_eq!(
+                config_path(xdg, Some(Path::new("/home/u"))).unwrap(),
+                Path::new("/home/u/.config/tin/profile.conf")
+            );
+        }
+        assert!(config_path(None, None).is_err());
+        assert!(config_path(None, Some(Path::new("relative"))).is_err());
+    }
+
+    #[test]
+    fn persistence_missing_replace_and_invalid_file() {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            env::temp_dir().join(format!("tin-profile-test-{}-{id}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("nested/profile.conf");
+        assert_eq!(Profile::load_from(&path).unwrap(), Profile::default());
+        profile().save_to(&path).unwrap();
+        assert_eq!(Profile::load_from(&path).unwrap(), profile());
+        Profile::default().save_to(&path).unwrap();
+        assert_eq!(Profile::load_from(&path).unwrap(), Profile::default());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        fs::write(&path, "invalid").unwrap();
+        assert!(Profile::load_from(&path).is_err());
+        fs::write(&path, [0xff]).unwrap();
+        assert!(Profile::load_from(&path).is_err());
+    }
+}

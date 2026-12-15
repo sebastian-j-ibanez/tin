@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" width="44" height="44" fill="none">
+  <title>tin — rough metal nugget</title>
+  <desc>An irregular chunk of metal with angular, fractured facets and an uneven outline.</desc>
+  <g stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="1.35" d="M5 14 16 5 31 8 39 22 32 35 17 39 6 30 5 14Z"/>
+    <path stroke-width="1" opacity="0.75" d="M5 14 18 17 16 5M18 17 31 8M18 17 25 28 31 8M25 28 39 22M25 28 32 35M25 28 17 39 18 17M18 17 6 30"/>
+  </g>
+</svg>
