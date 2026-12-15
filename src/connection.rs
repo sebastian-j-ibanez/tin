@@ -293,6 +293,77 @@ pub fn connect(
     Ok(child)
 }
 
+// xfreerdp3 opens an X11 window (also under XWayland). Process creation
+// alone can precede that window by several seconds. This is a UI hint only.
+pub async fn wait_for_window(
+    pid: u32,
+    done: &std::sync::atomic::AtomicBool,
+    executor: &gpui::BackgroundExecutor,
+) {
+    use std::{sync::atomic::Ordering, time::Duration};
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt},
+    };
+
+    // Give the process a moment to start even on desktops without EWMH.
+    executor.timer(Duration::from_millis(400)).await;
+    if done.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return;
+    };
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| {
+        conn.intern_atom(true, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+    };
+    let (Some(clients), Some(owner)) = (atom(b"_NET_CLIENT_LIST"), atom(b"_NET_WM_PID")) else {
+        return;
+    };
+    if clients == 0 || owner == 0 {
+        return;
+    }
+
+    // Limit polling if the window manager omits process IDs.
+    let mut other_windows = std::collections::HashSet::new();
+    for _ in 0..100 {
+        if done.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(list) = conn
+            .get_property(false, root, clients, AtomEnum::WINDOW, 0, u32::MAX)
+            .ok()
+            .and_then(|request| request.reply().ok())
+        else {
+            return;
+        };
+        let Some(windows) = list.value32() else {
+            return;
+        };
+        for window in windows {
+            if other_windows.contains(&window) {
+                continue;
+            }
+            let property = conn
+                .get_property(false, window, owner, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|request| request.reply().ok());
+            if let Some(id) = property.and_then(|p| p.value32()?.next()) {
+                if id == pid {
+                    return;
+                }
+                other_windows.insert(window);
+            }
+        }
+        executor.timer(Duration::from_millis(200)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

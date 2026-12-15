@@ -20,9 +20,8 @@ use workflow::{NameEdit, NameEditKind, PendingAction, Snapshot};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use connection::Profile;
 use gpui::{
@@ -47,6 +46,13 @@ actions!(
         CancelName
     ]
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyringState {
+    Idle,
+    Reading,
+    Updating,
+}
 
 struct Tin {
     store: profiles::Store,
@@ -81,10 +87,42 @@ struct Tin {
     gateway_password: Entity<TextInput>,
     same_password: bool,
     remember_password: bool,
-    credentials_busy: bool,
+    keyring: KeyringState,
     status: String,
     is_error: bool,
-    session: Option<Arc<AtomicBool>>,
+    session: Option<Session>,
+}
+
+struct Session {
+    stop: Arc<AtomicBool>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Connecting,
+    Running,
+    Disconnecting(Instant),
+}
+
+impl Session {
+    fn started(&mut self) {
+        if self.phase == Phase::Connecting {
+            self.phase = Phase::Running;
+        }
+    }
+
+    fn disconnect(&mut self) {
+        if !self.stop.swap(true, Ordering::Relaxed) {
+            self.phase = Phase::Disconnecting(Instant::now());
+        }
+    }
+}
+
+enum SessionEvent {
+    Started,
+    Ended(String),
+    Failed(String),
 }
 
 struct WorkerDone(Arc<AtomicBool>);
@@ -96,6 +134,10 @@ impl Drop for WorkerDone {
 }
 
 impl Tin {
+    fn credentials_busy(&self) -> bool {
+        self.keyring != KeyringState::Idle
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
         let (mut store, status, is_error) = match profiles::Store::load() {
             Ok(store) => (store, String::new(), false),
@@ -170,7 +212,7 @@ impl Tin {
                 .new(|cx| TextInput::new(String::new(), "Gateway password", true, cx)),
             same_password: store_same_password,
             remember_password: false,
-            credentials_busy: false,
+            keyring: KeyringState::Idle,
             status,
             is_error,
             session: None,
@@ -196,29 +238,33 @@ impl Tin {
     }
 
     fn load_passwords(&mut self, identity: String, cx: &mut Context<Self>) {
-        self.credentials_busy = true;
-        self.status = "Checking the Linux keyring… You may be asked to unlock it.".into();
+        self.keyring = KeyringState::Reading;
         let profile_id = self.store.active_id.clone();
         let key = credentials::key(&profile_id);
         let task = cx.read_credentials(&key);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.credentials_busy = false;
-                if this.store.active_id != profile_id || credentials::identity(&this.profile(cx)) != identity {
+                this.keyring = KeyringState::Idle;
+                if this.store.active_id != profile_id {
                     cx.notify(); return;
                 }
                 this.keyring_may_exist = !matches!(&result, Ok(None));
+                // The form stays editable during reads. Session-only passwords
+                // are excluded from dirty(), so check those fields explicitly.
+                let untouched = !this.dirty(cx)
+                    && credentials::identity(&this.profile(cx)) == identity
+                    && this.password.read(cx).value().is_empty()
+                    && this.gateway_password.read(cx).value().is_empty();
                 match result {
-                    Ok(Some((account, bytes))) if account == credentials::ACCOUNT => {
+                    Ok(Some((account, bytes))) if untouched && account == credentials::ACCOUNT => {
                         match credentials::SavedPasswords::decode(&bytes) {
                             Ok(saved) if saved.identity == identity => {
                                 this.password.update(cx, |input, cx| input.set_value(saved.password, cx));
                                 this.gateway_password.update(cx, |input, cx| input.set_value(saved.gateway_password, cx));
                                 this.same_password = saved.same_password;
                                 this.remember_password = true;
-                                this.status.clear();
-                                this.is_error = false;
+                                this.clean_snapshot = Some(this.snapshot(cx));
                             }
                             Ok(_) => {
                                 this.status = "Saved passwords belong to different connection details. Enter your password and save again.".into();
@@ -227,16 +273,12 @@ impl Tin {
                             Err(error) => { this.status = error; this.is_error = true; }
                         }
                     }
-                    Ok(_) => {
-                        this.status = "Settings loaded. Enter your password to connect.".into();
-                        this.is_error = false;
-                    }
+                    Ok(_) => {}
                     Err(_) => {
                         this.status = "Could not read the Linux keyring. Unlock your Secret Service keyring, or enter your password manually.".into();
                         this.is_error = true;
                     }
                 }
-                this.clean_snapshot = Some(this.snapshot(cx));
                 if let Some(warning) = this.deferred_warning.take() {
                     this.status = warning; this.is_error = true;
                 }
@@ -257,9 +299,18 @@ impl Tin {
         }
     }
 
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            session.disconnect();
+            self.status.clear();
+            self.is_error = false;
+            cx.notify();
+        }
+    }
+
     fn connect(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_some()
-            || self.credentials_busy
+            || self.credentials_busy()
             || self.dialog_busy
             || self.pending_action.is_some()
             || self.name_edit.is_some()
@@ -300,11 +351,13 @@ impl Tin {
             self.gateway_password
                 .update(cx, |input, cx| input.clear(window, cx));
         }
-        const STARTING: &str = "Starting FreeRDP…";
-        self.status = STARTING.into();
+        self.status.clear();
         self.is_error = false;
         let stop = Arc::new(AtomicBool::new(false));
-        self.session = Some(stop.clone());
+        self.session = Some(Session {
+            stop: stop.clone(),
+            phase: Phase::Connecting,
+        });
         let done = Arc::new(AtomicBool::new(false));
         let quit_stop = stop.clone();
         let quit_done = done.clone();
@@ -321,38 +374,49 @@ impl Tin {
             }
         })
         .detach();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = async_channel::unbounded();
         // Keep all process I/O and waiting off the UI thread. The worker also
-        // reaps the process when the launcher closes or Disconnect is pressed.
-        let completed = WorkerDone(done);
+        // reaps the process when the launcher quits or Disconnect is pressed.
+        let executor = cx.background_executor().clone();
+        let completed = WorkerDone(done.clone());
         let worker = std::thread::Builder::new().name("tin-freerdp".into()).spawn(move || {
             let _completed = completed;
             let mut child = match connection::connect(profile, password, gateway_password) {
                 Ok(child) => child,
-                Err(error) => { let _ = sender.send((error, true, true)); return; }
+                Err(error) => { let _ = sender.try_send(SessionEvent::Failed(error)); return; }
             };
-            let _ = sender.send((String::new(), false, false));
+            // Observe startup independently so an unresponsive display cannot
+            // prevent the process worker from killing and reaping FreeRDP.
+            let started = sender.clone();
+            let pid = child.id();
+            executor.clone().spawn(async move {
+                connection::wait_for_window(pid, &done, &executor).await;
+                if !done.load(Ordering::Acquire) {
+                    let _ = started.try_send(SessionEvent::Started);
+                }
+            }).detach();
             loop {
                 if stop.load(Ordering::Relaxed) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = sender.send(("Disconnected.".into(), false, true));
+                    let _ = sender.try_send(SessionEvent::Ended("Disconnected.".into()));
                     return;
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let success = status.success();
-                        let message = if success { "Session ended.".into() } else {
-                            format!("FreeRDP exited ({status}). Check credentials, network, and certificate trust. Output is not retained.")
+                        let event = if status.success() {
+                            SessionEvent::Ended("Session ended.".into())
+                        } else {
+                            SessionEvent::Failed(format!("FreeRDP exited ({status}). Check credentials, network, and certificate trust. Output is not retained."))
                         };
-                        let _ = sender.send((message, !success, true));
+                        let _ = sender.try_send(event);
                         return;
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                     Err(error) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = sender.send((format!("Could not monitor FreeRDP: {error}"), true, true));
+                        let _ = sender.try_send(SessionEvent::Failed(format!("Could not monitor FreeRDP: {error}")));
                         return;
                     }
                 }
@@ -366,45 +430,40 @@ impl Tin {
             return;
         }
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                match receiver.try_recv() {
-                    Ok((message, error, finished)) => {
+            let result = loop {
+                match receiver.recv().await {
+                    Ok(SessionEvent::Started) => {
                         if this
                             .update(cx, |this, cx| {
-                                if finished {
-                                    this.session = None;
-                                    this.status = message;
-                                    this.is_error = error;
-                                } else if this.status == STARTING {
-                                    this.status.clear();
+                                if let Some(session) = &mut this.session {
+                                    session.started();
+                                    cx.notify();
                                 }
-                                cx.notify();
                             })
                             .is_err()
-                            || finished
                         {
-                            break;
+                            return;
                         }
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        if this.upgrade().is_none() {
-                            break;
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.session = None;
-                            this.status = "Connection worker stopped unexpectedly.".into();
-                            this.is_error = true;
-                            cx.notify();
-                        });
-                        break;
-                    }
+                    Ok(SessionEvent::Ended(message)) => break (message, false),
+                    Ok(SessionEvent::Failed(error)) => break (error, true),
+                    Err(_) => break ("Connection worker stopped unexpectedly.".into(), true),
                 }
+            };
+            // Show at least three dots on a fast disconnect. This only delays
+            // resetting the button, never stopping or reaping the child.
+            if !result.1
+                && let Ok(Some(Phase::Disconnecting(since))) =
+                    this.read_with(cx, |this, _| this.session.as_ref().map(|s| s.phase))
+            {
+                let remaining = Duration::from_millis(320).saturating_sub(since.elapsed());
+                cx.background_executor().timer(remaining).await;
             }
+            let _ = this.update(cx, |this, cx| {
+                this.session = None;
+                (this.status, this.is_error) = result;
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -413,8 +472,8 @@ impl Tin {
 
 impl Drop for Tin {
     fn drop(&mut self) {
-        if let Some(stop) = &self.session {
-            stop.store(true, Ordering::Relaxed);
+        if let Some(session) = &self.session {
+            session.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -501,4 +560,24 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn startup_cannot_undo_disconnect() {
+        let mut session = Session {
+            stop: Arc::new(AtomicBool::new(false)),
+            phase: Phase::Connecting,
+        };
+        session.disconnect();
+        let stopping = session.phase;
+        assert!(matches!(stopping, Phase::Disconnecting(_)));
+        assert!(session.stop.load(Ordering::Relaxed));
+        session.started();
+        session.disconnect();
+        assert!(session.phase == stopping);
+    }
 }

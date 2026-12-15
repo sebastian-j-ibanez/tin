@@ -1,6 +1,6 @@
 [package]
 name = "tin"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -12,3 +12,5 @@ raw-window-handle = "0.6.2"
 url = "2.5.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+async-channel = "2.5"
+x11rb = "0.13"

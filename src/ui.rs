@@ -1,8 +1,11 @@
 //! Settings layout. Connection state and credential handling live in `main`.
-use gpui::{Context, Entity, Focusable, Window, div, prelude::*, px, rgb, svg};
+use gpui::{
+    Animation, AnimationExt, Context, Entity, Focusable, Window, div, prelude::*, px, rgb, svg,
+};
 
 use crate::{
-    Connect, CredentialsTab, DesktopTab, LauncherTab, NetworkTab, NextTab, PreviousTab, Save, Tin,
+    Connect, CredentialsTab, DesktopTab, LauncherTab, NetworkTab, NextTab, Phase, PreviousTab,
+    Save, Tin,
     desktop::{Audio, DesktopSize},
     input::TextInput,
     profiles_ui::ProfileDrag,
@@ -92,6 +95,34 @@ pub(crate) fn button(
             cx.stop_propagation();
             activate(this, window, cx);
         }))
+}
+
+fn throbber(color: u32) -> impl IntoElement {
+    // Clockwise around a two-column, three-row braille cell.
+    let animation = Animation::new(std::time::Duration::from_millis(600))
+        .repeat()
+        .with_steps(6);
+    div().flex().gap(px(2.)).flex_shrink_0().with_animation(
+        "session-progress",
+        animation,
+        move |cell, progress| {
+            let head = (progress * 6.).round() as usize;
+            cell.children([[0, 5, 4], [1, 2, 3]].map(|column| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(column.map(|index| {
+                        let age = (head + 6 - index) % 6;
+                        div()
+                            .size(px(4.))
+                            .rounded_full()
+                            .bg(rgb(color))
+                            .opacity([1., 0.82, 0.64, 0.46, 0.32, 0.22][age])
+                    }))
+            }))
+        },
+    )
 }
 
 fn field(
@@ -292,8 +323,10 @@ impl Tin {
 
     fn sidebar_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
-        let running = self.session.is_some();
-        let busy = self.credentials_busy || self.dialog_busy;
+        let phase = self.session.as_ref().map(|session| session.phase);
+        let running = matches!(phase, Some(Phase::Running | Phase::Disconnecting(_)));
+        let changing = matches!(phase, Some(Phase::Connecting | Phase::Disconnecting(_)));
+        let busy = self.keyring == crate::KeyringState::Updating || self.dialog_busy;
         let action_text = if busy || running {
             colors.text
         } else {
@@ -342,11 +375,8 @@ impl Tin {
             )
             .child(
                 button("connect", cx, |this, window, cx| {
-                    if let Some(stop) = &this.session {
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        this.status = "Disconnecting…".into();
-                        this.is_error = false;
-                        cx.notify();
+                    if this.session.is_some() {
+                        this.disconnect(cx);
                     } else {
                         this.connect(&Connect, window, cx);
                     }
@@ -368,9 +398,21 @@ impl Tin {
                     colors.connect
                 }))
                 .text_color(rgb(action_text))
-                .when(!busy, |el| el.hover(|style| style.opacity(0.85)))
-                .child(if running { "Disconnect" } else { "Connect" })
-                .when(!running, |button| {
+                .when(matches!(phase, Some(Phase::Disconnecting(_))), |button| {
+                    button.cursor_default()
+                })
+                .when(
+                    !busy && !matches!(phase, Some(Phase::Disconnecting(_))),
+                    |el| el.hover(|style| style.opacity(0.85)),
+                )
+                .child(match phase {
+                    None => "Connect",
+                    Some(Phase::Connecting) => "Connecting",
+                    Some(Phase::Running) => "Disconnect",
+                    Some(Phase::Disconnecting(_)) => "Disconnecting",
+                })
+                .when(changing, |button| button.child(throbber(action_text)))
+                .when(phase.is_none(), |button| {
                     button.child(
                         icon(colors, include_bytes!("../assets/icons/arrow-up-right.svg"))
                             .text_color(rgb(action_text)),
@@ -494,7 +536,7 @@ impl Tin {
         if self.pending_action.is_some()
             || self.name_edit.is_some()
             || self.dialog_busy
-            || self.credentials_busy
+            || self.keyring == crate::KeyringState::Updating
         {
             return;
         }
@@ -768,12 +810,12 @@ impl Tin {
 impl Render for Tin {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = palette(cx);
-        let busy = self.credentials_busy || self.dialog_busy;
+        let busy = self.keyring == crate::KeyringState::Updating || self.dialog_busy;
         let page_scroll = &self.page_scroll[self.active_tab as usize];
         let page = if busy {
             div().child(note(
                 colors,
-                if self.credentials_busy {
+                if self.keyring == crate::KeyringState::Updating {
                     "Please wait while tin updates the Linux keyring…"
                 } else {
                     "Finish the open dialog to continue."
@@ -925,7 +967,7 @@ impl Render for Tin {
                     ),
             )
             .when(self.pending_action.is_some(), |root| {
-                root.child(self.unsaved_dialog(cx))
+                root.child(self.pending_dialog(cx))
             })
     }
 }

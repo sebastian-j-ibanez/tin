@@ -94,7 +94,9 @@ fn control(
         .key_context("Button")
         .tab_index(0)
         .cursor_pointer()
-        .focus(move |style| style.border_color(rgb(colors.accent)).bg(rgb(colors.focus)))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |style| style.border_color(rgb(colors.accent)))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             click(this, window, cx);
@@ -156,6 +158,8 @@ impl Tin {
                 list = list.child(self.profile_name_editor(cx));
                 continue;
             }
+            let menu_highlight = rgba((colors.text << 8) | 0x18);
+            let menu_open = self.context_profile.as_ref() == Some(&profile.id);
             let selected = profile.id == self.store.active_id;
             let id = profile.id.clone();
             let context_id = id.clone();
@@ -167,11 +171,11 @@ impl Tin {
                     .flex()
                     .items_center()
                     .rounded_md()
-                    .bg(rgb(if selected {
-                        colors.active_row
-                    } else {
-                        colors.panel
-                    }))
+                    .when(selected, |row| row.bg(rgb(colors.active_row)))
+                    .when(!selected && menu_open, |row| row.bg(rgb(colors.hover)))
+                    .when(!selected && !menu_open, |row| {
+                        row.hover(move |style| style.bg(rgb(colors.hover)))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
@@ -184,6 +188,9 @@ impl Tin {
                             (ElementId::from("profile"), profile.id.clone()),
                             cx,
                             move |this, window, cx| {
+                                if this.context_profile.take().is_some() {
+                                    cx.notify();
+                                }
                                 this.request_action(PendingAction::Switch(id.clone()), window, cx);
                             },
                         )
@@ -195,10 +202,12 @@ impl Tin {
                         .px_3()
                         .py_2()
                         .rounded_md()
-                        .text_color(rgb(if selected { colors.text } else { colors.muted }))
-                        .hover(move |style| {
-                            style.bg(rgb(colors.hover)).text_color(rgb(colors.text))
-                        })
+                        .text_color(rgb(if selected || menu_open {
+                            colors.text
+                        } else {
+                            colors.muted
+                        }))
+                        .hover(move |style| style.text_color(rgb(colors.text)))
                         .when(self.can_reorder_profiles(), |name| {
                             name.on_drag(
                                 ProfileDrag {
@@ -234,18 +243,24 @@ impl Tin {
                                 this.toggle_context(more_id.clone(), cx);
                             },
                         )
-                        .p_2()
-                        .rounded_md()
-                        .hover(move |style| style.bg(rgb(colors.border)))
+                        .mr_1()
+                        .p_1()
+                        .rounded_sm()
+                        .when(menu_open, |button| button.bg(menu_highlight))
+                        .hover(move |style| style.bg(menu_highlight))
                         .tooltip(move |_, cx| cx.new(|_| Hint("Profile actions".into())).into())
-                        .child(ui::icon(colors, MORE).size(px(15.))),
+                        .child(
+                            ui::icon(colors, MORE)
+                                .size(px(16.))
+                                .when(menu_open, |icon| icon.text_color(rgb(colors.accent))),
+                        ),
                     )
                     .when(self.can_reorder_profiles(), |row| {
                         row.child(drop_zone(profile.id.clone(), false, cx))
                             .child(drop_zone(profile.id.clone(), true, cx))
                     }),
             );
-            if self.context_profile.as_ref() == Some(&profile.id) {
+            if menu_open {
                 let rename_id = profile.id.clone();
                 let duplicate_id = profile.id.clone();
                 let delete_id = profile.id.clone();
@@ -257,54 +272,64 @@ impl Tin {
                         .rounded_sm()
                         .hover(move |style| style.bg(rgb(colors.hover)))
                 };
-                row = row.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p_1()
-                        .gap_1()
-                        .rounded_md()
-                        .bg(rgb(colors.bg))
-                        .child(
-                            menu_item(control(
-                                (ElementId::from("rename-profile"), profile.id.clone()),
-                                cx,
-                                move |this, window, cx| {
-                                    this.begin_rename(rename_id.clone(), window, cx);
-                                },
-                            ))
-                            .child("Rename"),
-                        )
-                        .child(
-                            menu_item(control(
-                                (ElementId::from("duplicate-profile"), profile.id.clone()),
-                                cx,
-                                move |this, window, cx| {
-                                    this.request_action(
-                                        PendingAction::Duplicate(duplicate_id.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ))
-                            .child("Duplicate"),
-                        )
-                        .child(
-                            menu_item(control(
-                                (ElementId::from("delete-profile"), profile.id.clone()),
-                                cx,
-                                move |this, window, cx| {
-                                    this.request_action(
-                                        PendingAction::Delete(delete_id.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ))
-                            .text_color(rgb(colors.error))
-                            .child("Delete"),
-                        ),
-                );
+                // Dismiss on release so collapsing the inline menu cannot
+                // move the next row out from under a pending click.
+                row = row
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_profile = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .gap_1()
+                            .rounded_md()
+                            .bg(rgb(colors.bg))
+                            .child(
+                                menu_item(control(
+                                    (ElementId::from("rename-profile"), profile.id.clone()),
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.begin_rename(rename_id.clone(), window, cx);
+                                    },
+                                ))
+                                .child("Rename"),
+                            )
+                            .child(
+                                menu_item(control(
+                                    (ElementId::from("duplicate-profile"), profile.id.clone()),
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.request_action(
+                                            PendingAction::Duplicate(duplicate_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child("Duplicate"),
+                            )
+                            .child(
+                                menu_item(control(
+                                    (ElementId::from("delete-profile"), profile.id.clone()),
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.request_action(
+                                            PendingAction::Delete(delete_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .text_color(rgb(colors.error))
+                                .child("Delete"),
+                            ),
+                    );
             }
             list = list.child(row);
         }
@@ -359,9 +384,17 @@ impl Tin {
             .child(list)
     }
 
-    pub(crate) fn unsaved_dialog(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn pending_dialog(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
-        let busy = self.dialog_busy || self.credentials_busy;
+        let content = match &self.pending_action {
+            Some(PendingAction::ConfirmDelete(id)) => {
+                let Some(profile) = self.store.get(id) else {
+                    return div();
+                };
+                self.delete_dialog(&profile.name, cx)
+            }
+            _ => self.unsaved_dialog(cx),
+        };
         div()
             .absolute()
             .occlude()
@@ -373,7 +406,7 @@ impl Tin {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(460.))
+                    .w(px(if self.confirming_delete() { 340. } else { 460. }))
                     .p_6()
                     .rounded_lg()
                     .border_1()
@@ -381,73 +414,130 @@ impl Tin {
                     .bg(rgb(colors.panel))
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .child(content),
+            )
+    }
+
+    fn delete_dialog(&self, name: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = palette(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .id("delete-question")
+                    .w_full()
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
+                    .whitespace_normal()
+                    .text_center()
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Delete Profile '{name}'?")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap_2()
                     .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Unsaved changes"),
+                        ui::button("delete-profile-confirm", cx, Self::confirm_delete)
+                            .track_focus(&self.pending_focus[1])
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(|style| style.border_color(rgb(colors.text)))
+                            .bg(rgb(colors.disconnect))
+                            .text_color(rgb(colors.text))
+                            .hover(|style| style.opacity(0.85))
+                            .child("Delete"),
                     )
-                    .child(format!(
-                        "Save changes to {} before continuing?",
-                        self.store.active().name
-                    ))
-                    .when(self.is_error, |element| {
-                        element.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(colors.error))
-                                .child(self.status.clone()),
-                        )
-                    })
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                ui::button("cancel-pending", cx, |this, window, cx| {
-                                    this.cancel_pending(window, cx)
-                                })
-                                .track_focus(&self.pending_focus[0])
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(colors.border))
-                                .child("Cancel"),
-                            )
-                            .child(
-                                ui::button("discard-pending", cx, |this, window, cx| {
-                                    this.confirm_pending(false, window, cx)
-                                })
-                                .track_focus(&self.pending_focus[1])
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(colors.border))
-                                .child("Discard"),
-                            )
-                            .child(
-                                ui::button("save-pending", cx, |this, window, cx| {
-                                    this.confirm_pending(true, window, cx)
-                                })
-                                .track_focus(&self.pending_focus[2])
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .focus(|style| style.border_color(rgb(colors.text)))
-                                .bg(rgb(if busy { colors.border } else { colors.accent }))
-                                .text_color(rgb(if busy { colors.text } else { colors.bg }))
-                                .child(if busy {
-                                    "Saving…"
-                                } else {
-                                    "Save"
-                                }),
-                            ),
+                        ui::button("delete-profile-cancel", cx, Self::cancel_pending)
+                            .track_focus(&self.pending_focus[0])
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .hover(move |style| style.bg(rgb(colors.hover)))
+                            .child("Cancel"),
+                    ),
+            )
+    }
+
+    fn unsaved_dialog(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = palette(cx);
+        let busy = self.dialog_busy || self.credentials_busy();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Unsaved changes"),
+            )
+            .child(format!(
+                "Save changes to {} before continuing?",
+                self.store.active().name
+            ))
+            .when(self.is_error, |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(colors.error))
+                        .child(self.status.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ui::button("cancel-pending", cx, |this, window, cx| {
+                            this.cancel_pending(window, cx)
+                        })
+                        .track_focus(&self.pending_focus[0])
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .child("Cancel"),
+                    )
+                    .child(
+                        ui::button("discard-pending", cx, |this, window, cx| {
+                            this.confirm_pending(false, window, cx)
+                        })
+                        .track_focus(&self.pending_focus[1])
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(colors.border))
+                        .child("Discard"),
+                    )
+                    .child(
+                        ui::button("save-pending", cx, |this, window, cx| {
+                            this.confirm_pending(true, window, cx)
+                        })
+                        .track_focus(&self.pending_focus[2])
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus(|style| style.border_color(rgb(colors.text)))
+                        .bg(rgb(if busy { colors.border } else { colors.accent }))
+                        .text_color(rgb(if busy { colors.text } else { colors.bg }))
+                        .child(if busy { "Saving…" } else { "Save" }),
                     ),
             )
     }

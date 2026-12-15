@@ -9,6 +9,7 @@ pub(crate) enum PendingAction {
     Import,
     Duplicate(String),
     Delete(String),
+    ConfirmDelete(String),
     Quit,
 }
 
@@ -76,7 +77,7 @@ impl Tin {
         if self.close_approved {
             return true;
         }
-        if self.credentials_busy || self.dialog_busy {
+        if self.credentials_busy() || self.dialog_busy {
             return false;
         }
         if self.dirty(cx) {
@@ -93,7 +94,7 @@ impl Tin {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.credentials_busy || self.dialog_busy || self.pending_action.is_some() {
+        if self.credentials_busy() || self.dialog_busy || self.pending_action.is_some() {
             return;
         }
         if matches!(&action, PendingAction::Switch(id) if id == &self.store.active_id) {
@@ -123,7 +124,7 @@ impl Tin {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_busy || self.credentials_busy {
+        if self.dialog_busy || self.credentials_busy() || self.confirming_delete() {
             return;
         }
         if save {
@@ -160,17 +161,17 @@ impl Tin {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .pending_focus
+        let count = if self.confirming_delete() { 2 } else { 3 };
+        let current = self.pending_focus[..count]
             .iter()
             .position(|handle| handle.is_focused(window))
-            .unwrap_or(2);
-        let next = (current + if backwards { 2 } else { 1 }) % 3;
+            .unwrap_or(count - 1);
+        let next = (current + if backwards { count - 1 } else { 1 }) % count;
         window.focus(&self.pending_focus[next], cx);
     }
 
     pub(crate) fn cancel_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_busy || self.credentials_busy {
+        if self.dialog_busy || self.credentials_busy() {
             return;
         }
         self.pending_action = None;
@@ -205,7 +206,17 @@ impl Tin {
                 let name = self.unique_name(&format!("{} copy", entry.name));
                 self.start_name(NameEditKind::Duplicate { id }, name, window, cx);
             }
-            PendingAction::Delete(id) => self.delete_profile(id, window, cx),
+            PendingAction::Delete(id) | PendingAction::ConfirmDelete(id) => {
+                if self.store.entries.len() == 1 {
+                    self.fail("Keep at least one connection profile".into(), cx);
+                    return;
+                }
+                if self.store.get(&id).is_some() {
+                    self.pending_action = Some(PendingAction::ConfirmDelete(id));
+                    window.focus(&self.pending_focus[0], cx);
+                    cx.notify();
+                }
+            }
             PendingAction::Quit => {
                 self.close_approved = true;
                 cx.quit();
@@ -256,7 +267,7 @@ impl Tin {
     }
 
     pub(crate) fn begin_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.credentials_busy || self.dialog_busy || self.pending_action.is_some() {
+        if self.credentials_busy() || self.dialog_busy || self.pending_action.is_some() {
             return;
         }
         if let Some(error) = self.storage_error.clone() {
@@ -292,7 +303,7 @@ impl Tin {
     }
 
     pub(crate) fn commit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.credentials_busy || self.dialog_busy {
+        if self.credentials_busy() || self.dialog_busy {
             return;
         }
         let Some(edit) = self.name_edit.take() else {
@@ -342,7 +353,7 @@ impl Tin {
     }
 
     pub(crate) fn can_reorder_profiles(&self) -> bool {
-        !self.credentials_busy
+        !self.credentials_busy()
             && !self.dialog_busy
             && self.pending_action.is_none()
             && self.name_edit.is_none()
@@ -379,7 +390,7 @@ impl Tin {
     }
 
     pub(crate) fn toggle_context(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.dialog_busy || self.credentials_busy || self.pending_action.is_some() {
+        if self.dialog_busy || self.credentials_busy() || self.pending_action.is_some() {
             return;
         }
         self.context_profile = if self.context_profile.as_ref() == Some(&id) {
@@ -494,48 +505,48 @@ impl Tin {
         }
     }
 
-    fn delete_profile(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.entries.len() == 1 {
-            self.fail("Keep at least one connection profile".into(), cx);
-            return;
-        }
-        let Some(entry) = self.store.get(&id) else {
+    pub(crate) fn confirming_delete(&self) -> bool {
+        matches!(self.pending_action, Some(PendingAction::ConfirmDelete(_)))
+    }
+
+    pub(crate) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PendingAction::ConfirmDelete(id)) = &self.pending_action else {
             return;
         };
-        let prompt = window.prompt(
-            gpui::PromptLevel::Warning,
-            &format!("Delete profile ‘{}’?", entry.name),
-            Some("This also removes its remembered password from the Linux keyring."),
-            &["Cancel", "Delete profile"],
-            cx,
-        );
-        self.dialog_busy = true;
+        let key = credentials::key(id);
+        let mut candidate = self.store.clone();
+        let result = candidate.delete(id).and_then(|_| candidate.save());
+        self.pending_action = None;
+        self.select_tab(self.active_tab, window, cx);
+        if let Err(error) = result {
+            self.fail(error, cx);
+            return;
+        }
+        let active_changed = candidate.active_id != self.store.active_id;
+        self.store = candidate;
+        if active_changed {
+            self.open_active(false, window, cx);
+        }
+        self.keyring = crate::KeyringState::Updating;
+        let delete = cx.delete_credentials(&key);
         cx.spawn_in(window, async move |this, cx| {
-            let answer = prompt.await;
+            let result = delete.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.dialog_busy = false;
-                if answer != Ok(1) { cx.notify(); return; }
-                let mut candidate = this.store.clone();
-                if let Err(error) = candidate.delete(&id).and_then(|_| candidate.save()) { this.fail(error, cx); return; }
-                let active_changed = candidate.active_id != this.store.active_id;
-                this.store = candidate;
-                if active_changed { this.open_active(false, window, cx); }
-                this.credentials_busy = true;
-                let key = credentials::key(&id);
-                let delete = cx.delete_credentials(&key);
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = delete.await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.credentials_busy = false;
-                        if active_changed { this.open_active(true, window, cx); }
-                        if result.is_err() {
-                            let warning = "Profile deleted, but its remembered password could not be removed from the Linux keyring.".to_string();
-                            if this.credentials_busy { this.deferred_warning = Some(warning); }
-                            else { this.fail(warning, cx); }
-                        } else if !active_changed { this.status = "Profile deleted.".into(); this.is_error = false; }
-                        cx.notify();
-                    });
-                }).detach();
+                this.keyring = crate::KeyringState::Idle;
+                if active_changed {
+                    this.open_active(true, window, cx);
+                }
+                if result.is_err() {
+                    let warning = "Profile deleted, but its remembered password could not be removed from the Linux keyring.".to_string();
+                    if this.credentials_busy() {
+                        this.deferred_warning = Some(warning);
+                    } else {
+                        this.fail(warning, cx);
+                    }
+                } else if !active_changed {
+                    this.status = "Profile deleted.".into();
+                    this.is_error = false;
+                }
                 cx.notify();
             });
         }).detach();
@@ -543,7 +554,7 @@ impl Tin {
     }
 
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.credentials_busy
+        if self.credentials_busy()
             || self.name_edit.is_some()
             || (self.dialog_busy && self.pending_action.is_none())
             || (self.pending_action.is_some() && !self.dialog_busy)
@@ -617,7 +628,7 @@ impl Tin {
         }
         let id = self.store.active_id.clone();
         let key = credentials::key(&id);
-        self.credentials_busy = true;
+        self.keyring = crate::KeyringState::Updating;
         self.status = "Profile saved. Updating the Linux keyring…".into();
         self.is_error = false;
         let task = if remember {
@@ -628,7 +639,7 @@ impl Tin {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.credentials_busy = false;
+                this.keyring = crate::KeyringState::Idle;
                 this.dialog_busy = false;
                 if this.store.active_id != id { cx.notify(); return; }
                 match result {
