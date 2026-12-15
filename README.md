@@ -35,6 +35,14 @@ make build
 make install PREFIX="$HOME/.local"
 ```
 
+## Features & Settings
+
+Import an `.rdp` file or enter a server in **Network**. Add your username and password in **Credentials**, then click **Connect**.
+
+- **Profiles**: Save and switch between connections.
+- **Desktop**: Adjust resolution, scaling, sound, and clipboard sharing.
+- **Launcher**: Customize the theme, font, and tray icon.
+
 ## Uninstall
 
 Run this from the project directory.
@@ -46,33 +54,6 @@ make uninstall PREFIX="$HOME/.local"
 Use the same `PREFIX` and `DESTDIR` you used for installation.
 
 For a system-wide install under the default `/usr/local`, run `sudo make uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
-
-## Features & Settings
-
-### Profiles and RDP import
-
-Supports creating and saving connection settings, and importing RDP files.
-
-### Connection settings
-
-The launcher preserves these options from the original alias:
-
-```text
-/v:<server>
-/u:<DOMAIN\username>
-/gateway:g:<gateway>,u:<username>,d:<domain>,type:rpc,p:<gateway-password>
-/load-balance-info:tsv://MS Terminal Services Plugin.1.Standard
-+clipboard
-+dynamic-resolution
-/size:100%
-/audio-mode:0
-```
-
-The remote password is supplied with `/p:`. These lines are **not** shell commands: they are written directly to a pipe, one argument per line. `xfreerdp3` is launched with only `/args-from:stdin` in its argument list. This syntax is documented by the locally installed `xfreerdp3(1)` manual (FreeRDP 3.33.1).
-
-Load-balance information is editable; clearing it omits that option. An empty gateway omits the gateway option entirely. Gateway transport uses RPC. The options above show the Desktop defaults. Choosing explicit scaling adds `/scale-desktop:<percentage>`. Clipboard sharing allows clipboard data to cross between the local and remote machine.
-
-Named profiles, their order, and the active selection are stored in `$XDG_CONFIG_HOME/tin/profiles.conf`, falling back to `$HOME/.config/tin/profiles.conf`. Writes replace the file atomically with owner-only permissions. Creating, importing, renaming, duplicating, deleting, and selecting profiles persist those actions; field edits require **Save profile**. The versioned format preserves spaces and backslashes and contains no password fields. On first use, existing `profile.conf` settings migrate into **Default**; the legacy file is retained, and Default keeps the old keyring namespace.
 
 ## License
 
