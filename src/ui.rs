@@ -321,12 +321,33 @@ impl Tin {
             .child(self.sidebar_footer(cx))
     }
 
+    fn can_save_profile(&self, cx: &gpui::App) -> bool {
+        !self.credentials_busy()
+            && !self.dialog_busy
+            && self.pending_action.is_none()
+            && self.name_edit.is_none()
+            && self.storage_error.is_none()
+            && self.dirty(cx)
+    }
+
     fn sidebar_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
         let phase = self.session.as_ref().map(|session| session.phase);
         let running = matches!(phase, Some(Phase::Running | Phase::Disconnecting(_)));
         let changing = matches!(phase, Some(Phase::Connecting | Phase::Disconnecting(_)));
         let busy = self.keyring == crate::KeyringState::Updating || self.dialog_busy;
+        let save_button = if self.can_save_profile(cx) {
+            button("save", cx, |this, window, cx| this.save(window, cx))
+                .border_color(rgb(colors.border))
+                .hover(|style| style.bg(rgb(colors.hover)))
+        } else {
+            div()
+                .id("save")
+                .cursor_default()
+                .bg(rgb(colors.disabled_bg))
+                .border_color(rgb(colors.disabled_bg))
+                .text_color(rgb(colors.disabled_text))
+        };
         let action_text = if busy || running {
             colors.text
         } else {
@@ -359,14 +380,12 @@ impl Tin {
                 )
             })
             .child(
-                button("save", cx, |this, window, cx| this.save(window, cx))
+                save_button
                     .flex()
                     .justify_center()
                     .py_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(colors.border))
-                    .when(!busy, |el| el.hover(|style| style.bg(rgb(colors.hover))))
                     .child(if busy {
                         "Updating keyring…"
                     } else {
@@ -896,7 +915,7 @@ impl Render for Tin {
             .on_action(cx.listener(|this, _: &Save, window, cx| {
                 if this.pending_action.is_some() {
                     this.confirm_pending(true, window, cx);
-                } else {
+                } else if this.can_save_profile(cx) {
                     this.save(window, cx);
                 }
             }))

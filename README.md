@@ -13,7 +13,9 @@ Intended to be a convenient wrapper around `FreeRDP` without needing the termina
 Install on Arch/CachyOS:
 
 ```sh
+# Install Arch packages.
 sudo pacman -S --needed base-devel rustup freerdp fontconfig libxkbcommon-x11 vulkan-icd-loader xdg-desktop-portal
+# Install stable Rust toolchain.
 rustup default stable
 ```
 

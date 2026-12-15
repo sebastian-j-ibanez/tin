@@ -1,5 +1,5 @@
 use crate::{
-    Connect, PendingAction, Tin,
+    Connect, PendingAction, Phase, Tin,
     launcher::{IconColor, Settings},
     open_launcher,
     theme::Theme,
@@ -100,16 +100,30 @@ enum Command {
     Quit,
     Offline,
     Online,
+    PhaseChanged(Option<Phase>),
+}
+
+impl Command {
+    fn enabled(self, phase: Option<Phase>) -> bool {
+        match self {
+            Self::Connect => phase.is_none(),
+            Self::Disconnect => phase == Some(Phase::Running),
+            _ => true,
+        }
+    }
 }
 
 struct Indicator {
     tx: async_channel::Sender<Command>,
     tone: Tone,
+    phase: Option<Phase>,
 }
 
 impl Indicator {
     fn send(&self, command: Command) {
-        let _ = self.tx.try_send(command);
+        if command.enabled(self.phase) {
+            let _ = self.tx.try_send(command);
+        }
     }
 }
 
@@ -159,6 +173,7 @@ impl Tray for Indicator {
         .map(|(label, command)| {
             StandardItem {
                 label: label.into(),
+                enabled: command.enabled(self.phase),
                 activate: Box::new(move |tray: &mut Self| tray.send(command)),
                 ..Default::default()
             }
@@ -185,11 +200,25 @@ pub async fn run(view: Entity<Tin>, cx: &mut AsyncApp) {
         return;
     };
     let (tx, rx) = async_channel::unbounded();
-    let handle = (Indicator { tx, tone }).spawn().await;
-    let available = handle.is_ok();
+    let phase = cx.update(|cx| view.read(cx).session.as_ref().map(|s| s.phase));
+    let _session_subscription = cx.update(|cx| {
+        let tx = tx.downgrade();
+        let mut previous = phase;
+        cx.observe(&view, move |view, cx| {
+            let next = view.read(cx).session.as_ref().map(|s| s.phase);
+            if next != previous
+                && let Some(tx) = tx.upgrade()
+            {
+                previous = next;
+                let _ = tx.try_send(Command::PhaseChanged(next));
+            }
+        })
+    });
+    let handle = (Indicator { tx, tone, phase }).spawn().await;
     let indicator = handle
         .map_err(|error| eprintln!("System tray unavailable: {error}"))
         .ok();
+    let icon_handle = indicator.clone();
     // GPUI updates the application appearance even with no windows, but its
     // appearance callbacks are window-scoped. Sample the cached value only.
     cx.spawn(async move |cx| {
@@ -205,21 +234,23 @@ pub async fn run(view: Entity<Tin>, cx: &mut AsyncApp) {
             for window in cx.update(|cx| cx.windows()) {
                 let _ = window.update(cx, |_, window, _| tone.apply(window));
             }
-            if let Some(handle) = &indicator {
+            if let Some(handle) = &icon_handle {
                 handle.update(|tray| tray.tone = tone).await;
             }
         }
     })
     .detach();
-    if !available {
-        return;
-    }
+    let Some(indicator) = indicator else { return };
     set_available(&view, true, cx);
     // Keep the root entity alive while its native window is closed.
     loop {
         let event = rx.recv().await;
         let command = event.unwrap_or(Command::Offline);
         match command {
+            Command::PhaseChanged(phase) => {
+                indicator.update(|tray| tray.phase = phase).await;
+                continue;
+            }
             Command::Online => {
                 set_available(&view, true, cx);
                 continue;
@@ -284,21 +315,47 @@ mod tests {
         let mut tray = Indicator {
             tx,
             tone: Tone::Light,
+            phase: None,
         };
         tray.activate(0, 0);
         assert!(matches!(rx.try_recv(), Ok(Command::Show)));
-        let mut labels = Vec::new();
-        for item in tray.menu() {
-            let MenuItem::Standard(item) = item else {
-                panic!("unexpected tray item")
-            };
-            labels.push(item.label);
-            (item.activate)(&mut tray);
+        for (phase, connect, disconnect) in [
+            (None, true, false),
+            (Some(Phase::Connecting), false, false),
+            (Some(Phase::Running), false, true),
+            (
+                Some(Phase::Disconnecting(std::time::Instant::now())),
+                false,
+                false,
+            ),
+            (None, true, false),
+        ] {
+            tray.phase = phase;
+            let mut items = Vec::new();
+            for item in tray.menu() {
+                let MenuItem::Standard(item) = item else {
+                    panic!("unexpected tray item")
+                };
+                items.push((item.label, item.enabled));
+                (item.activate)(&mut tray);
+            }
+            assert_eq!(
+                items,
+                [
+                    ("Connect".into(), connect),
+                    ("Disconnect".into(), disconnect),
+                    ("Quit".into(), true),
+                ]
+            );
+            if connect {
+                assert!(matches!(rx.try_recv(), Ok(Command::Connect)));
+            }
+            if disconnect {
+                assert!(matches!(rx.try_recv(), Ok(Command::Disconnect)));
+            }
+            assert!(matches!(rx.try_recv(), Ok(Command::Quit)));
+            assert!(rx.is_empty());
         }
-        assert_eq!(labels, ["Connect", "Disconnect", "Quit"]);
-        assert!(matches!(rx.try_recv(), Ok(Command::Connect)));
-        assert!(matches!(rx.try_recv(), Ok(Command::Disconnect)));
-        assert!(matches!(rx.try_recv(), Ok(Command::Quit)));
     }
 
     #[test]
@@ -322,6 +379,7 @@ mod tests {
         let icons = Indicator {
             tx,
             tone: Tone::Light,
+            phase: None,
         }
         .icon_pixmap();
         assert!(!icons.is_empty());
