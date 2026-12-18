@@ -34,14 +34,14 @@ cd tin
 
 ```sh
 ./build.sh build
-PREFIX="$HOME/.local" ./build.sh install
+./build.sh install
 ```
 
-Running `./build.sh` alone builds the release binary. The install step uses that binary unless you set `BINARY` to another path. Set `DESTDIR` to stage files under a packaging directory.
+By default, tin installs under `~/.local`. For a system-wide install, run `sudo PREFIX=/usr/local ./build.sh install`. Run `./build.sh` without arguments for help. Set `BINARY` to install a different executable or `DESTDIR` to stage files for packaging.
 
 ## Features & Settings
 
-Import an `.rdp` file or enter a server in **Network**. Add your username and password in **Credentials**, then click **Connect**.
+Import an `.rdp` file or enter connection settings manually.
 
 - **Profiles**: Save and switch between connections.
 - **RD Gateway**: Enter a gateway in **Network** to choose RPC, HTTP, or Auto. By default tin always uses the configured gateway. **Try direct first** contacts the server directly and uses the gateway only if the direct TCP connection cannot be established. Certificate or sign-in failures do not trigger fallback.
@@ -56,19 +56,17 @@ For IPv6 gateways, use `2001:db8::1` for the default port or `[2001:db8::1]:8443
 
 Changing the server, account or gateway clears autofilled passwords. To replace the old keyring entry, enter new passwords, select **Remember** and save. To remove remembered passwords, open the original profile, turn off **Remember** and save. Saving unrelated settings leaves unreadable keyring entries alone.
 
-When a profile first needs gateway settings that v0.3.1 cannot read, tin starts using `profiles-v2.conf` in the tin configuration directory. The original `profiles.conf` stays available to v0.3.1 as a rollback snapshot. Subsequent changes to the two files do not sync. Both versions use the same Linux keyring.
-
 ## Uninstall
 
 Run this from the project directory.
 
 ```sh
-PREFIX="$HOME/.local" ./build.sh uninstall
+./build.sh uninstall
 ```
 
 Use the same `PREFIX` and `DESTDIR` you used for installation.
 
-To remove a system-wide install under the default `/usr/local`, run `sudo ./build.sh uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
+To remove a system-wide install under `/usr/local`, run `sudo PREFIX=/usr/local ./build.sh uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
 
 ## License
 

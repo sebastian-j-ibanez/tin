@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="${DESTDIR-}${PREFIX-/usr/local}"
+root="${DESTDIR-}${PREFIX:-$HOME/.local}"
 apps="$root/share/applications"
 icons="$root/share/icons/hicolor/scalable/apps"
 project=$(dirname -- "$0")
@@ -19,7 +19,7 @@ install_variant() {
 
 usage() {
     echo "Usage: $0 [build|install|uninstall]"
-    echo "Defaults: build, PREFIX=/usr/local, DESTDIR empty, BINARY=target/release/tin"
+    echo 'Defaults: PREFIX=$HOME/.local, DESTDIR empty, BINARY=target/release/tin'
 }
 
 if (( $# > 1 )); then
@@ -27,7 +27,7 @@ if (( $# > 1 )); then
     exit 2
 fi
 
-case ${1-build} in
+case ${1-usage} in
     build)
         cd -- "$project"
         cargo build --release --locked
@@ -45,6 +45,6 @@ case ${1-build} in
             rm -f -- "$apps/$name.desktop" "$icons/$name.svg"
         done
         ;;
-    -h|--help) usage ;;
+    usage|-h|--help) usage ;;
     *) usage >&2; exit 2 ;;
 esac
