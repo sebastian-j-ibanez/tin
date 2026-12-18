@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "tin-profiles-v1";
+const EXTENDED_FILE: &str = "profiles-v2.conf";
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +239,13 @@ impl Store {
     }
 
     fn load_from(path: &Path, legacy: &Path) -> Result<Self, String> {
+        // Only a missing newer file permits a fallback. Never treat corruption
+        // or permission errors as permission to use an older connection route.
+        match fs::read_to_string(path.with_file_name(EXTENDED_FILE)) {
+            Ok(text) => return Self::decode(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(format!("Could not read profiles: {error}")),
+        }
         match fs::read_to_string(path) {
             Ok(text) => Self::decode(&text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -264,6 +272,25 @@ impl Store {
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
+        // The collection format is unchanged, but v0.3.1 rejects the entire
+        // collection for one unknown field or comma in a gateway account.
+        // Fork once and keep the last compatible collection for rollback.
+        let extended = path.with_file_name(EXTENDED_FILE);
+        let needs_extended = self.entries.iter().any(|entry| {
+            let p = &entry.settings;
+            p.gateway_options != crate::gateway::GatewayOptions::default()
+                || p.gateway_username.contains(',')
+                || p.gateway_domain.contains(',')
+        });
+        let path = if needs_extended
+            || extended
+                .try_exists()
+                .map_err(|error| format!("Could not check profile storage: {error}"))?
+        {
+            &extended
+        } else {
+            path
+        };
         write_settings(path, &self.encode()?)
     }
 }
@@ -456,6 +483,49 @@ mod tests {
                 .active()
                 .same_password
         );
+    }
+
+    #[test]
+    fn gateway_settings_leave_a_readable_rollback_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "tin-rollback-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("profiles.conf");
+        let legacy = dir.join("profile.conf");
+        let extended = dir.join(EXTENDED_FILE);
+        let mut current = Store::load_from(&path, &legacy).unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let settings = &mut current.entries[0].settings;
+        settings.gateway = "gw.example".into();
+        settings.gateway_options.transport = crate::gateway::Transport::Http;
+        current.save_to(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(Store::load_from(&path, &legacy).unwrap(), current);
+        let new_id = current.create("Direct", &Profile::default()).unwrap();
+        current.save_to(&path).unwrap();
+        let mut current = Store::load_from(&path, &legacy).unwrap();
+        assert_eq!(current.active_id, new_id);
+        assert!(current.active().settings.gateway.is_empty());
+        current.set_active("default").unwrap();
+        assert_eq!(
+            current.active().settings.gateway_options.transport,
+            crate::gateway::Transport::Http
+        );
+        current.get_mut("default").unwrap().settings.gateway_options = Default::default();
+        current.save_to(&path).unwrap();
+        assert_eq!(Store::load_from(&path, &legacy).unwrap(), current);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::write(&extended, "broken").unwrap();
+        assert!(Store::load_from(&path, &legacy).is_err());
+        fs::remove_file(&extended).unwrap();
+        current.entries[0].settings.gateway_username = "Surname, First".into();
+        current.save_to(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(Store::load_from(&path, &legacy).unwrap(), current);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
