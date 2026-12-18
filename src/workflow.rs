@@ -14,16 +14,10 @@ pub(crate) enum PendingAction {
 }
 
 pub(crate) enum NameEditKind {
-    New {
-        settings: Profile,
-        warnings: Vec<String>,
-    },
-    Rename {
-        id: String,
-    },
-    Duplicate {
-        id: String,
-    },
+    New,
+    Import(Box<rdp::ImportResult>),
+    Rename { id: String },
+    Duplicate { id: String },
 }
 
 pub(crate) struct NameEdit {
@@ -248,15 +242,7 @@ impl Tin {
                 self.open_active(true, window, cx);
                 self.select_tab(self.active_tab, window, cx);
             }
-            PendingAction::New => self.start_name(
-                NameEditKind::New {
-                    settings: Profile::default(),
-                    warnings: vec![],
-                },
-                String::new(),
-                window,
-                cx,
-            ),
+            PendingAction::New => self.start_name(NameEditKind::New, String::new(), window, cx),
             PendingAction::Import => self.import_file(window, cx),
             PendingAction::Duplicate(id) => {
                 let Some(entry) = self.store.get(&id) else {
@@ -298,11 +284,19 @@ impl Tin {
         candidate
     }
 
+    pub(crate) fn import_review(&self) -> Option<(&rdp::ImportResult, &str)> {
+        let edit = self.name_edit.as_ref()?;
+        match &edit.kind {
+            NameEditKind::Import(imported) => Some((imported, &edit.error)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn naming_new_profile(&self) -> bool {
         self.name_edit.as_ref().is_some_and(|edit| {
             matches!(
                 edit.kind,
-                NameEditKind::New { .. } | NameEditKind::Duplicate { .. }
+                NameEditKind::New | NameEditKind::Duplicate { .. }
             )
         })
     }
@@ -345,7 +339,7 @@ impl Tin {
     }
 
     pub(crate) fn cancel_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let new_profile = self.naming_new_profile();
+        let new_profile = self.naming_new_profile() || self.import_review().is_some();
         self.name_edit = None;
         if new_profile {
             self.select_tab(self.active_tab, window, cx);
@@ -372,12 +366,10 @@ impl Tin {
         let mut candidate = self.store.clone();
         let mut warnings = vec![];
         let result = match &edit.kind {
-            NameEditKind::New {
-                settings,
-                warnings: imported,
-            } => {
-                warnings = imported.clone();
-                candidate.create(&name, settings).map(|_| ())
+            NameEditKind::New => candidate.create(&name, &Profile::default()).map(|_| ()),
+            NameEditKind::Import(imported) => {
+                warnings = imported.warnings.clone();
+                candidate.create(&name, &imported.profile).map(|_| ())
             }
             NameEditKind::Rename { id } => candidate.rename(id, &name),
             NameEditKind::Duplicate { id } => candidate.duplicate(id, &name).map(|_| ()),
@@ -503,15 +495,8 @@ impl Tin {
                 match result {
                     Ok(imported) => {
                         let name = this.unique_name(&name);
-                        this.start_name(
-                            NameEditKind::New {
-                                settings: imported.profile,
-                                warnings: imported.warnings,
-                            },
-                            name,
-                            window,
-                            cx,
-                        );
+                        this.page_scroll[this.active_tab as usize].scroll_to_item(0);
+                        this.start_name(NameEditKind::Import(Box::new(imported)), name, window, cx);
                     }
                     Err(error) => this.fail(error, cx),
                 }

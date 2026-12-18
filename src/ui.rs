@@ -617,6 +617,82 @@ impl Tin {
         .child(div().flex_1().child(tab.title()))
     }
 
+    fn review_page(
+        &self,
+        imported: &crate::rdp::ImportResult,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use crate::gateway::Route;
+        let colors = palette(cx);
+        let p = &imported.profile;
+        let route = match p.gateway_options.route {
+            Route::Review => "Choose a route in Network before connecting",
+            Route::DirectFirst => "Try direct first, then the gateway",
+            Route::Always if p.gateway.is_empty() => "Direct connection",
+            Route::Always => "Always use the gateway",
+        };
+        section(colors, "Connection details")
+            .child(field(colors, "Profile name", &self.name_input))
+            .when(!error.is_empty(), |page| {
+                page.child(div().text_color(rgb(colors.error)).child(error.to_owned()))
+            })
+            .child(format!("Server · {}", p.server))
+            .when(!p.gateway.is_empty(), |page| {
+                page.child(format!("Gateway · {}", p.gateway))
+            })
+            .child(route)
+            .child(if p.desktop.clipboard {
+                "Clipboard sharing on"
+            } else {
+                "Clipboard sharing off"
+            })
+            .when(!imported.warnings.is_empty(), |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Review before importing"),
+                        )
+                        .children(
+                            imported
+                                .warnings
+                                .iter()
+                                .map(|warning| div().whitespace_normal().child(warning.clone())),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("accept-import", cx, Self::commit_name)
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(colors.connect))
+                            .bg(rgb(colors.connect))
+                            .text_color(rgb(colors.bg))
+                            .child("Import profile"),
+                    )
+                    .child(
+                        button("cancel-import", cx, Self::cancel_name)
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .child("Cancel"),
+                    ),
+            )
+    }
+
     fn network_page(&self, cx: &mut Context<Self>) -> gpui::Div {
         use crate::gateway::{Route, Transport};
         let colors = palette(cx);
@@ -908,6 +984,7 @@ impl Render for Tin {
         let colors = palette(cx);
         let busy = self.keyring == crate::KeyringState::Updating || self.dialog_busy;
         let page_scroll = &self.page_scroll[self.active_tab as usize];
+        let review = self.import_review();
         let page = if busy {
             div().child(note(
                 colors,
@@ -917,6 +994,8 @@ impl Render for Tin {
                     "Finish the open dialog to continue."
                 },
             ))
+        } else if let Some((imported, error)) = review {
+            self.review_page(imported, error, cx)
         } else if self.naming_new_profile() {
             div().child(note(
                 colors,
@@ -1035,13 +1114,13 @@ impl Render for Tin {
                                 div()
                                     .text_size(px(22.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(self.active_tab.title()),
+                                    .child(if review.is_some() { "Review import" } else { self.active_tab.title() }),
                             )
                             .child(
                                 div()
                                     .mt_2()
                                     .text_color(rgb(colors.muted))
-                                    .child(self.active_tab.description()),
+                                    .child(if review.is_some() { "Check the destination and changes. Importing saves a profile without connecting." } else { self.active_tab.description() }),
                             ),
                     )
                     .child(

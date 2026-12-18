@@ -33,6 +33,7 @@ pub fn parse(bytes: &[u8]) -> Result<ImportResult, String> {
     let text = decode(bytes)?;
     let mut fields = BTreeMap::<String, String>::new();
     let mut warnings = BTreeSet::new();
+    let mut ignored = BTreeSet::new();
     for (line_index, line) in text.split('\n').enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.trim().is_empty() {
@@ -77,10 +78,49 @@ pub fn parse(bytes: &[u8]) -> Result<ImportResult, String> {
                 return Err(format!("Duplicate RDP property: {name}"));
             }
         } else if name.contains("password") || matches!(name.as_str(), "signature" | "signscope") {
-            warnings.insert("Embedded passwords and signatures are not imported".to_string());
+            warnings.insert("Tin does not verify file signatures or import embedded passwords. Verify the file source before connecting.".into());
+        } else if name.starts_with("remoteapplication")
+            || matches!(name.as_str(), "alternate shell" | "shell working directory")
+        {
+            warnings.insert(
+                "RemoteApp and startup commands are ignored. Tin opens a desktop session.".into(),
+            );
+        } else if name.contains("authenticat")
+            || name.contains("credssp")
+            || name.contains("security")
+            || name.contains("credential")
+        {
+            warnings.insert("File authentication policies are ignored. Tin uses FreeRDP security negotiation and rejects untrusted certificates.".into());
+        } else if name.starts_with("redirect")
+            || name.ends_with("store direct")
+            || name.ends_with("storedirect")
+            || name == "audiocapturemode"
+        {
+            warnings.insert("Unsupported device and resource sharing requests are ignored.".into());
+        } else if name.starts_with("gateway")
+            || name.contains("address")
+            || name.contains("redirection")
+        {
+            warnings.insert("Additional routing settings are ignored. Verify the server and gateway shown here.".into());
         } else {
-            warnings.insert(format!("Unsupported RDP setting: {name} ({kind})"));
+            ignored.insert(name);
         }
+    }
+    // Bound the review UI even for a file with thousands of distinct settings.
+    if !ignored.is_empty() {
+        let names = ignored
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = ignored.len().saturating_sub(8);
+        let suffix = if rest == 0 {
+            String::new()
+        } else {
+            format!(" and {rest} more")
+        };
+        warnings.insert(format!("Unsupported settings ignored: {names}{suffix}."));
     }
     let mut take = |key: &str| fields.remove(key).unwrap_or_default();
     let address = take("full address");
@@ -354,6 +394,27 @@ mod tests {
         assert!(!format!("{:?}", imported).contains("secret"));
         assert!(imported.profile.load_balance_info.is_empty());
     }
+    #[test]
+    fn review_groups_sensitive_changes_and_limits_ignored_names() {
+        let mut file = String::from(
+            "full address:s:host\nusername:s:user\nauthentication level:i:2\nremoteapplicationprogram:s:private\ndrivestoredirect:s:private\ngatewayprofileusagemethod:i:1\n",
+        );
+        for n in 0..100 {
+            file.push_str(&format!("custom{n}:s:private\n"));
+        }
+        let report = parse(file.as_bytes()).unwrap().warnings.join(" ");
+        for notice in [
+            "authentication",
+            "RemoteApp",
+            "sharing",
+            "routing",
+            "92 more",
+        ] {
+            assert!(report.contains(notice));
+        }
+        assert!(!report.contains("private"));
+    }
+
     #[test]
     fn gateway_usage_and_ipv6() {
         for method in [0, 4] {
