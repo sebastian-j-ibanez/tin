@@ -171,19 +171,6 @@ fn note(colors: &'static Palette, text: &'static str) -> gpui::Div {
         .child(text)
 }
 
-fn setting(colors: &'static Palette, label: &'static str, value: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .py_3()
-        .border_b_1()
-        .border_color(rgb(colors.border))
-        .child(div().text_color(rgb(colors.muted)).child(label))
-        .child(value)
-}
-
 fn desktop_sizes(saved: DesktopSize) -> (Vec<DesktopSize>, Vec<DesktopSize>) {
     use DesktopSize::{Percent, Pixels};
     let mut percentages = vec![Percent(75), Percent(90), Percent(100)];
@@ -618,7 +605,11 @@ impl Tin {
         .child(div().flex_1().child(tab.title()))
     }
 
-    fn network_page(&self, colors: &'static Palette) -> gpui::Div {
+    fn network_page(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::gateway::{Route, Transport};
+        let colors = palette(cx);
+        let options = self.gateway_options;
+        let has_gateway = !self.gateway.read(cx).value().is_empty();
         div()
             .flex()
             .flex_col()
@@ -635,7 +626,37 @@ impl Tin {
                         "Gateway · optional for direct connections",
                         &self.gateway,
                     ))
-                    .child(setting(colors, "Transport", "RPC")),
+                    .when(has_gateway, |section| {
+                        section.child(choices(
+                            "Connection route",
+                            options.route,
+                            [(Route::Always, "Always use gateway"), (Route::DirectFirst, "Try direct first")],
+                            |this, route, _| this.gateway_options.route = route,
+                            cx,
+                        ))
+                        .child(note(colors, match options.route {
+                            Route::Always => "All connections to this server go through the gateway.",
+                            Route::DirectFirst => "Uses the gateway only if the direct TCP connection fails. Certificate and sign-in errors stop the attempt.",
+                            Route::Review => "Choose a route before connecting. This file uses Windows gateway defaults.",
+                        }))
+                        .child(choices(
+                            "Gateway transport",
+                            options.transport,
+                            [(Transport::Rpc, "RPC"), (Transport::Http, "HTTP"), (Transport::Auto, "Auto")],
+                            |this, transport, _| this.gateway_options.transport = transport,
+                            cx,
+                        ))
+                    })
+                    .when(!has_gateway && options.route != Route::Always, |section| {
+                        section.child(note(colors, "Enter a gateway above or confirm that tin should connect directly."))
+                            .child(choices(
+                                "Connection route",
+                                options.route,
+                                [(Route::Always, "Use direct connection")],
+                                |this, route, _| this.gateway_options.route = route,
+                                cx,
+                            ))
+                    }),
             )
             .child(
                 section(colors, "Session routing")
@@ -889,7 +910,7 @@ impl Render for Tin {
             ))
         } else {
             match self.active_tab {
-                SettingsTab::Network => self.network_page(colors),
+                SettingsTab::Network => self.network_page(cx),
                 SettingsTab::Desktop => self.desktop_page(cx),
                 SettingsTab::Launcher => self.launcher_page(cx),
                 SettingsTab::Credentials => self.credentials_page(cx),
