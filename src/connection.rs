@@ -805,6 +805,107 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the FreeRDP 3 development package, pkg-config and cc"]
+    fn freerdp_gateway_parser() {
+        use crate::gateway::{Route, Transport};
+        let flags = Command::new("pkg-config")
+            .args(["--cflags", "--libs", "freerdp-client3"])
+            .output()
+            .unwrap();
+        assert!(
+            flags.status.success(),
+            "FreeRDP 3 development files are required"
+        );
+        let dir = env::current_exe().unwrap().with_extension("gateway-test");
+        fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("probe");
+        assert!(
+            Command::new("cc")
+                .args([
+                    "-Wno-deprecated-declarations",
+                    "tests/gateway_parser.c",
+                    "-o"
+                ])
+                .arg(&probe)
+                .args(
+                    std::str::from_utf8(&flags.stdout)
+                        .unwrap()
+                        .split_whitespace()
+                )
+                .status()
+                .unwrap()
+                .success()
+        );
+        let decode = |p: &Profile, remote: &str, password: &str| {
+            let options = connection_options(p, remote, password).unwrap();
+            let mut child = Command::new(&probe)
+                .arg("/args-from:stdin")
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{}", options.join("\n")).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "FreeRDP failed to enable the gateway"
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let mut ipv6 = profile();
+        ipv6.gateway_domain.clear();
+        for (input, host, port) in [
+            ("[2001:db8::abcd]", "2001:db8::abcd", 443),
+            ("2001:db8::1234", "2001:db8::1234", 443),
+            ("[::1]:8443", "::1", 8443),
+        ] {
+            ipv6.gateway = input.into();
+            assert_eq!(
+                decode(&ipv6, "dummy", "test"),
+                format!("{host}\n{port}\nuser\n\n0 1 0\ndummy\ntest")
+            );
+        }
+        let mut p = profile();
+        p.gateway = "gw.invalid:444".into();
+        for (transport, flags) in [
+            (Transport::Rpc, "1 0"),
+            (Transport::Http, "0 1"),
+            (Transport::Auto, "1 1"),
+        ] {
+            for (route, bypass) in [(Route::Always, 0), (Route::DirectFirst, 1)] {
+                p.gateway_options = GatewayOptions { transport, route };
+                // An embedded domain must survive an empty domain input.
+                (p.gateway_username, p.gateway_domain) = match route {
+                    Route::Always => (r"d,om\O'Neil,one".into(), String::new()),
+                    _ => ("O'Neil,one".into(), "d,om".into()),
+                };
+                for password in [
+                    "ordinary",
+                    " a ☃,b ",
+                    "a'b",
+                    "a\"b",
+                    "a\\b",
+                    "end\\",
+                    "end'",
+                    "end\"",
+                    r#"\,\'"\\,"#,
+                ] {
+                    // Exercise both the shared and independent password paths.
+                    let remote = if bypass == 0 { password } else { "dummy" };
+                    assert_eq!(
+                        decode(&p, remote, password),
+                        format!(
+                            "gw.invalid\n444\nO'Neil,one\nd,om\n{bypass} {flags}\n{remote}\n{password}"
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn format_round_trip_and_malformed_data() {
         let mut p = profile();
         p.username = "  DOMAIN\\user=name ☃  ".into();
