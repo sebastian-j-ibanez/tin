@@ -27,6 +27,10 @@ pub fn identity(profile: &Profile) -> String {
     .collect()
 }
 
+pub(crate) fn binding_changed(loaded: Option<&str>, profile: &Profile) -> bool {
+    loaded.is_some_and(|saved| saved != identity(profile))
+}
+
 pub struct SavedPasswords {
     pub identity: String,
     pub password: String,
@@ -35,6 +39,31 @@ pub struct SavedPasswords {
 }
 
 impl SavedPasswords {
+    // Only an accepted read grants permission to manage the existing item.
+    // Ignore late results if the user has already edited this form.
+    pub fn from_read<E>(
+        result: Result<Option<(String, Vec<u8>)>, E>,
+        expected_identity: &str,
+        untouched: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some((account, bytes)) = result.map_err(|_| {
+            "Could not read the Linux keyring. Unlock it and reopen the profile, or enter a session password."
+        })? else {
+            return Ok(None);
+        };
+        if !untouched {
+            return Ok(None);
+        }
+        if account != ACCOUNT {
+            return Err("Unexpected keyring account. Saved passwords were left unchanged.".into());
+        }
+        let saved = Self::decode(&bytes)?;
+        if saved.identity != expected_identity {
+            return Err("Saved passwords belong to different connection details. Enter new passwords and select Remember to replace them.".into());
+        }
+        Ok(Some(saved))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
         Ok(format!(

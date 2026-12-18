@@ -40,6 +40,62 @@ pub(crate) struct Snapshot {
     gateway_password: String,
 }
 
+enum KeyringChange {
+    Keep,
+    Write(Vec<u8>),
+    Remove,
+}
+
+impl Snapshot {
+    // Compute everything from a copy. Failed validation or persistence must
+    // never switch the live form to sharing the remote password.
+    fn prepare_save(
+        &mut self,
+        loaded_identity: Option<&str>,
+        previous: Option<&Snapshot>,
+    ) -> Result<KeyringChange, String> {
+        if credentials::binding_changed(loaded_identity, &self.settings) {
+            return Err("Enter passwords for the new connection details.".into());
+        }
+        if self.remember_password {
+            self.settings.validate()?;
+        } else {
+            self.settings.validate_gateway_draft()?;
+        }
+        if self.settings.gateway.is_empty() {
+            self.same_password = true;
+            self.gateway_password.clear();
+        }
+        if !self.remember_password {
+            // Unchecked is the initial state on failed, skipped, mismatched
+            // or missing reads. Only a loaded password can be unchecked to forget it.
+            return Ok(if loaded_identity.is_some() {
+                KeyringChange::Remove
+            } else {
+                KeyringChange::Keep
+            });
+        }
+        if loaded_identity.is_some()
+            && previous.is_some_and(|saved| {
+                saved.remember_password
+                    && saved.same_password == self.same_password
+                    && saved.password == self.password
+                    && saved.gateway_password == self.gateway_password
+            })
+        {
+            return Ok(KeyringChange::Keep);
+        }
+        credentials::SavedPasswords {
+            identity: credentials::identity(&self.settings),
+            password: self.password.clone(),
+            gateway_password: self.gateway_password.clone(),
+            same_password: self.same_password,
+        }
+        .encode()
+        .map(KeyringChange::Write)
+    }
+}
+
 impl Tin {
     pub(crate) fn snapshot(&self, cx: &App) -> Snapshot {
         Snapshot {
@@ -145,6 +201,9 @@ impl Tin {
         }) {
             self.same_password = saved.same_password;
             self.remember_password = saved.remember_password;
+            self.loaded_identity = saved
+                .remember_password
+                .then(|| credentials::identity(&saved.settings));
             self.password
                 .update(cx, |input, cx| input.set_value(saved.password, cx));
             self.gateway_password
@@ -338,7 +397,6 @@ impl Tin {
             return;
         }
         self.open_active(false, window, cx);
-        self.keyring_may_exist = false;
         self.import_warnings = warnings;
         self.status = if self.import_warnings.is_empty() {
             String::new()
@@ -465,9 +523,7 @@ impl Tin {
 
     fn open_active(&mut self, load_passwords: bool, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.store.active().settings.clone();
-        if load_passwords {
-            self.keyring_may_exist = true;
-        }
+        self.loaded_identity = None;
         for (input, value) in [
             (&self.server, profile.server.clone()),
             (&self.username, profile.username.clone()),
@@ -557,95 +613,221 @@ impl Tin {
             self.fail(error, cx);
             return;
         }
-        let profile = self.profile(cx);
-        if profile.gateway.is_empty() {
-            self.same_password = true;
+        let mut snapshot = self.snapshot(cx);
+        if self.clear_stale_passwords(&snapshot.settings, cx) {
+            self.dialog_busy = false;
+            return;
         }
-        let remember = self.remember_password;
-        let secrets = if remember {
-            let saved = credentials::SavedPasswords {
-                identity: credentials::identity(&profile),
-                password: self.password.read(cx).value(),
-                gateway_password: if self.same_password {
-                    String::new()
-                } else {
-                    self.gateway_password.read(cx).value()
-                },
-                same_password: self.same_password,
-            };
-            let result = profile.validate().and_then(|_| {
-                if !profile.gateway.is_empty()
-                    && (if self.same_password {
-                        &saved.password
-                    } else {
-                        &saved.gateway_password
-                    })
-                    .contains(',')
-                {
-                    return Err("Gateway passwords containing commas are not supported yet".into());
-                }
-                saved.encode()
-            });
-            match result {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    self.fail(error, cx);
-                    return;
-                }
+        let change = match snapshot.prepare_save(
+            self.loaded_identity.as_deref(),
+            self.clean_snapshot.as_ref(),
+        ) {
+            Ok(change) => change,
+            Err(error) => {
+                self.fail(error, cx);
+                return;
             }
-        } else {
-            vec![]
         };
         let mut candidate = self.store.clone();
-        let saved = candidate
-            .get_mut(&candidate.active_id.clone())
-            .expect("active profile");
-        saved.settings = profile;
-        saved.same_password = self.same_password;
+        let id = candidate.active_id.clone();
+        let saved = candidate.get_mut(&id).expect("active profile");
+        saved.settings = snapshot.settings.clone();
+        saved.same_password = snapshot.same_password;
         if let Err(error) = candidate.save() {
             self.fail(error, cx);
             return;
         }
         self.store = candidate;
-        if !remember && !self.keyring_may_exist {
-            self.clean_snapshot = Some(self.snapshot(cx));
-            self.dialog_busy = false;
-            self.status = "Profile saved.".into();
-            self.is_error = false;
-            if let Some(action) = self.pending_action.take() {
-                self.run_action(action, window, cx);
-            }
-            cx.notify();
-            return;
-        }
-        let id = self.store.active_id.clone();
         let key = credentials::key(&id);
+        let task = match change {
+            KeyringChange::Keep => {
+                self.finish_save(snapshot, false, window, cx);
+                return;
+            }
+            KeyringChange::Write(secrets) => {
+                cx.write_credentials(&key, credentials::ACCOUNT, &secrets)
+            }
+            KeyringChange::Remove => cx.delete_credentials(&key),
+        };
         self.keyring = crate::KeyringState::Updating;
         self.status = "Profile saved. Updating the Linux keyring…".into();
         self.is_error = false;
-        let task = if remember {
-            cx.write_credentials(&key, credentials::ACCOUNT, &secrets)
-        } else {
-            cx.delete_credentials(&key)
-        };
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.keyring = crate::KeyringState::Idle;
                 this.dialog_busy = false;
-                if this.store.active_id != id { cx.notify(); return; }
-                match result {
-                    Ok(()) => {
-                        this.keyring_may_exist = remember;
-                        this.clean_snapshot = Some(this.snapshot(cx));
-                        this.status = if remember { "Profile saved." } else { "Profile saved. Any remembered password was removed." }.into(); this.is_error = false;
-                        if let Some(action) = this.pending_action.take() { this.run_action(action, window, cx); }
-                    }
-                    Err(_) => this.fail(if remember { "Profile saved, but its password could not be saved to the Linux keyring." } else { "Profile saved, but its remembered password could not be removed from the Linux keyring." }.into(), cx),
+                if this.store.active_id != id {
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
+                let removing = !snapshot.remember_password;
+                if result.is_ok() {
+                    this.finish_save(snapshot, removing, window, cx);
+                } else {
+                    let error = if removing {
+                        "Profile saved, but its remembered password could not be removed from the Linux keyring."
+                    } else {
+                        "Profile saved, but its password could not be saved to the Linux keyring."
+                    };
+                    this.fail(error.into(), cx);
+                }
             });
         }).detach();
         cx.notify();
+    }
+
+    fn finish_save(
+        &mut self,
+        snapshot: Snapshot,
+        removed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loaded_identity = snapshot
+            .remember_password
+            .then(|| credentials::identity(&snapshot.settings));
+        self.same_password = snapshot.same_password;
+        self.clean_snapshot = Some(snapshot);
+        self.dialog_busy = false;
+        self.status = if removed {
+            for input in [&self.password, &self.gateway_password] {
+                input.update(cx, |input, cx| input.clear(window, cx));
+            }
+            "Profile saved. Remembered password removed.".into()
+        } else {
+            "Profile saved.".into()
+        };
+        self.is_error = false;
+        if let Some(action) = self.pending_action.take() {
+            self.run_action(action, window, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{Route, Transport};
+
+    fn remembered() -> Snapshot {
+        Snapshot {
+            settings: Profile {
+                server: "host.invalid".into(),
+                username: "remote".into(),
+                gateway: "gateway.invalid".into(),
+                gateway_username: "gateway-user".into(),
+                ..Default::default()
+            },
+            same_password: false,
+            remember_password: true,
+            password: "synthetic remote".into(),
+            gateway_password: "synthetic gateway".into(),
+        }
+    }
+
+    #[test]
+    fn failed_save_does_not_enable_sharing() {
+        let mut form = remembered();
+        form.settings.gateway_options.route = Route::DirectFirst;
+        form.settings.gateway.clear();
+        assert!(form.prepare_save(None, None).is_err());
+        assert!(!form.same_password);
+        form.settings.gateway = "gateway.invalid".into();
+        let KeyringChange::Write(bytes) = form.clone().prepare_save(None, None).unwrap() else {
+            panic!("expected a keyring write")
+        };
+        let saved = credentials::SavedPasswords::decode(&bytes).unwrap();
+        assert!(!saved.same_password);
+        assert_eq!(saved.gateway_password, form.gateway_password);
+    }
+
+    #[test]
+    fn stale_credentials_cannot_be_rebound_or_removed() {
+        let saved = remembered();
+        let id = credentials::identity(&saved.settings);
+        for field in 0..5 {
+            let mut edited = saved.clone();
+            let p = &mut edited.settings;
+            [
+                &mut p.server,
+                &mut p.username,
+                &mut p.gateway,
+                &mut p.gateway_username,
+                &mut p.gateway_domain,
+            ][field]
+                .push('x');
+            assert!(credentials::binding_changed(Some(&id), p));
+            assert!(edited.prepare_save(Some(&id), Some(&saved)).is_err());
+            edited.remember_password = false;
+            assert!(edited.prepare_save(Some(&id), Some(&saved)).is_err());
+            assert!(matches!(
+                edited.prepare_save(None, Some(&saved)),
+                Ok(KeyringChange::Keep)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_opt_out_removes_a_loaded_password() {
+        let saved = remembered();
+        let id = credentials::identity(&saved.settings);
+        let mut edited = saved.clone();
+        edited.settings.desktop.clipboard = false;
+        edited.settings.gateway_options.transport = Transport::Http;
+        assert!(!credentials::binding_changed(Some(&id), &edited.settings));
+        assert!(matches!(
+            edited.prepare_save(Some(&id), Some(&saved)),
+            Ok(KeyringChange::Keep)
+        ));
+        edited.password = "new password".into();
+        assert!(matches!(
+            edited.prepare_save(Some(&id), Some(&saved)),
+            Ok(KeyringChange::Write(_))
+        ));
+        edited.remember_password = false;
+        assert!(matches!(
+            edited.prepare_save(Some(&id), Some(&saved)),
+            Ok(KeyringChange::Remove)
+        ));
+    }
+
+    #[test]
+    fn unavailable_and_late_reads_preserve_keyring_until_recovery() {
+        use credentials::{ACCOUNT, SavedPasswords};
+        let mut form = remembered();
+        let id = credentials::identity(&form.settings);
+        let KeyringChange::Write(bytes) = form.prepare_save(None, None).unwrap() else {
+            panic!("expected a keyring write")
+        };
+        form.remember_password = false;
+        form.password.clear();
+        form.gateway_password.clear();
+        let record = || Ok::<_, ()>(Some((ACCOUNT.to_owned(), bytes.clone())));
+        for result in [
+            SavedPasswords::from_read(Err(()), &id, true),
+            SavedPasswords::from_read(Ok::<_, ()>(None), &id, true),
+            SavedPasswords::from_read(record(), &id, false),
+            SavedPasswords::from_read(record(), "other", true),
+            SavedPasswords::from_read(
+                Ok::<_, ()>(Some(("other".into(), bytes.clone()))),
+                &id,
+                true,
+            ),
+            SavedPasswords::from_read(Ok::<_, ()>(Some((ACCOUNT.into(), vec![0xff]))), &id, true),
+        ] {
+            let binding = result.ok().flatten().map(|entry| entry.identity);
+            assert!(binding.is_none());
+            assert!(matches!(
+                form.prepare_save(binding.as_deref(), None),
+                Ok(KeyringChange::Keep)
+            ));
+        }
+        let recovered = SavedPasswords::from_read(record(), &id, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.identity, id);
+        assert_eq!(recovered.gateway_password, remembered().gateway_password);
     }
 }

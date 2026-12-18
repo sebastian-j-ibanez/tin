@@ -884,7 +884,9 @@ impl Tin {
                     .gap_3()
                     .child(checkbox(colors, self.remember_password))
                     .child("Remember in the Linux keyring"),
-                ),
+                ).when(self.loaded_identity.is_some() && !self.remember_password, |section| {
+                    section.child(note(colors, "Saving will remove this account’s passwords from the Linux keyring."))
+                }),
             )
     }
 }

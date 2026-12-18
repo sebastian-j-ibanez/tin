@@ -62,7 +62,8 @@ struct Tin {
     storage_error: Option<String>,
     pending_focus: [gpui::FocusHandle; 3],
     deferred_warning: Option<String>,
-    keyring_may_exist: bool,
+    // Set only for credentials actually loaded or successfully saved for this account.
+    loaded_identity: Option<String>,
     clean_snapshot: Option<Snapshot>,
     name_edit: Option<NameEdit>,
     name_input: Entity<TextInput>,
@@ -174,7 +175,7 @@ impl Tin {
             storage_error,
             pending_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             deferred_warning: None,
-            keyring_may_exist: true,
+            loaded_identity: None,
             clean_snapshot: None,
             name_edit: None,
             name_input: cx.new(|cx| TextInput::new(String::new(), "Profile name", false, cx)),
@@ -231,7 +232,14 @@ impl Tin {
             &view.gateway_password,
         ]
         .into_iter()
-        .map(|input| cx.observe(input, |_, _, cx| cx.notify()))
+        .map(|input| {
+            cx.observe(input, |this, _, cx| {
+                if this.loaded_identity.is_some() {
+                    this.clear_stale_passwords(&this.profile(cx), cx);
+                }
+                cx.notify();
+            })
+        })
         .collect();
         view.clean_snapshot = Some(view.snapshot(cx));
         if load_credentials {
@@ -250,44 +258,57 @@ impl Tin {
             let _ = this.update(cx, |this, cx| {
                 this.keyring = KeyringState::Idle;
                 if this.store.active_id != profile_id {
-                    cx.notify(); return;
+                    cx.notify();
+                    return;
                 }
-                this.keyring_may_exist = !matches!(&result, Ok(None));
                 // The form stays editable during reads. Session-only passwords
                 // are excluded from dirty(), so check those fields explicitly.
                 let untouched = !this.dirty(cx)
                     && credentials::identity(&this.profile(cx)) == identity
                     && this.password.read(cx).value().is_empty()
                     && this.gateway_password.read(cx).value().is_empty();
-                match result {
-                    Ok(Some((account, bytes))) if untouched && account == credentials::ACCOUNT => {
-                        match credentials::SavedPasswords::decode(&bytes) {
-                            Ok(saved) if saved.identity == identity => {
-                                this.password.update(cx, |input, cx| input.set_value(saved.password, cx));
-                                this.gateway_password.update(cx, |input, cx| input.set_value(saved.gateway_password, cx));
-                                this.same_password = saved.same_password;
-                                this.remember_password = true;
-                                this.clean_snapshot = Some(this.snapshot(cx));
-                            }
-                            Ok(_) => {
-                                this.status = "Saved passwords belong to different connection details. Enter your password and save again.".into();
-                                this.is_error = false;
-                            }
-                            Err(error) => { this.status = error; this.is_error = true; }
-                        }
+                match credentials::SavedPasswords::from_read(result, &identity, untouched) {
+                    Ok(Some(saved)) => {
+                        this.password
+                            .update(cx, |input, cx| input.set_value(saved.password, cx));
+                        this.gateway_password
+                            .update(cx, |input, cx| input.set_value(saved.gateway_password, cx));
+                        this.same_password = saved.same_password;
+                        this.loaded_identity = Some(identity);
+                        this.remember_password = true;
+                        this.clean_snapshot = Some(this.snapshot(cx));
                     }
-                    Ok(_) => {}
-                    Err(_) => {
-                        this.status = "Could not read the Linux keyring. Unlock your Secret Service keyring, or enter your password manually.".into();
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.status = error;
                         this.is_error = true;
                     }
                 }
                 if let Some(warning) = this.deferred_warning.take() {
-                    this.status = warning; this.is_error = true;
+                    this.status = warning;
+                    this.is_error = true;
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    // Also checked synchronously by Save and Connect (including tray actions).
+    // An input notification might still be queued when either is requested.
+    fn clear_stale_passwords(&mut self, profile: &Profile, cx: &mut Context<Self>) -> bool {
+        if !credentials::binding_changed(self.loaded_identity.as_deref(), profile) {
+            return false;
+        }
+        self.loaded_identity = None;
+        self.remember_password = false;
+        for input in [&self.password, &self.gateway_password] {
+            input.update(cx, |input, cx| input.set_value(String::new(), cx));
+        }
+        self.status = "Connection details changed. Enter passwords for this account. Saved passwords are unchanged.".into();
+        self.is_error = false;
+        cx.notify();
+        true
     }
 
     fn profile(&self, cx: &App) -> Profile {
@@ -326,6 +347,9 @@ impl Tin {
             return;
         }
         let profile = self.profile(cx);
+        if self.clear_stale_passwords(&profile, cx) {
+            return;
+        }
         if let Err(error) = profile.validate() {
             self.status = error;
             self.is_error = true;
