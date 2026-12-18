@@ -33,9 +33,11 @@ cd tin
 2. Build and install.
 
 ```sh
-make build
-make install PREFIX="$HOME/.local"
+./build.sh build
+PREFIX="$HOME/.local" ./build.sh install
 ```
+
+Running `./build.sh` alone builds the release binary. The install step uses that binary unless you set `BINARY` to another path. Set `DESTDIR` to stage files under a packaging directory.
 
 ## Features & Settings
 
@@ -50,12 +52,12 @@ Import an `.rdp` file or enter a server in **Network**. Add your username and pa
 Run this from the project directory.
 
 ```sh
-make uninstall PREFIX="$HOME/.local"
+PREFIX="$HOME/.local" ./build.sh uninstall
 ```
 
 Use the same `PREFIX` and `DESTDIR` you used for installation.
 
-For a system-wide install under the default `/usr/local`, run `sudo make uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
+To remove a system-wide install under the default `/usr/local`, run `sudo ./build.sh uninstall`. This removes the executable, desktop entries, and icons. Your profiles, preferences, and keyring credentials are preserved.
 
 ## License
 
