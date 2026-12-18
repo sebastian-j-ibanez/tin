@@ -10,7 +10,10 @@ int main(int argc, char **argv)
         return 1;
     rdpSettings *settings = client->context->settings;
     int rc = freerdp_client_settings_parse_command_line_arguments(settings, argc, argv, FALSE);
-    if (rc == 0 && freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled)) {
+    if (rc == 0 && freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled) &&
+        freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate) &&
+        !freerdp_settings_get_bool(settings, FreeRDP_AutoAcceptCertificate) &&
+        !freerdp_settings_get_bool(settings, FreeRDP_IgnoreCertificate)) {
         const char *domain = freerdp_settings_get_string(settings, FreeRDP_GatewayDomain);
         printf("%s\n%u\n%s\n%s\n%d %d %d\n%s\n%s",
                freerdp_settings_get_string(settings, FreeRDP_GatewayHostname),

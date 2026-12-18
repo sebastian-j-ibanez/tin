@@ -295,6 +295,8 @@ fn connection_options(
     if !profile.load_balance_info.is_empty() {
         options.push(format!("/load-balance-info:{}", profile.load_balance_info));
     }
+    // stdin carries options only. Never wait for an interactive trust decision.
+    options.push("/cert:deny".into());
     profile.desktop.append_options(&mut options);
     Ok(options)
 }
@@ -302,13 +304,14 @@ fn connection_options(
 // xfreerdp3 reports some timeouts as generic connection errors. Scan both
 // output streams without logging diagnostics or waiting for EOF from helpers.
 #[derive(Default)]
-struct TimeoutDetector {
+struct FailureDetector {
     tail: Vec<u8>,
     timed_out: bool,
     idle_timeout: bool,
+    certificate_rejected: bool,
 }
 
-impl TimeoutDetector {
+impl FailureDetector {
     fn scan(&mut self, chunk: &[u8]) {
         if self.idle_timeout {
             return;
@@ -319,6 +322,9 @@ impl TimeoutDetector {
         // A connection attempt can time out before a later session goes idle.
         self.idle_timeout = text.contains("errinfo_idle_timeout")
             || text.contains("the idle session limit timer on the server has elapsed");
+        self.certificate_rejected |= text.contains("certificate not trusted, aborting")
+            || text.contains("host key verification failed")
+            || text.contains("no certificate stored, automatically denying");
         self.timed_out |= text.contains("timed out")
             || text.contains("etimedout")
             || text.contains("errconnect_activation_timeout")
@@ -333,7 +339,7 @@ impl TimeoutDetector {
 
 pub struct Diagnostics {
     reader: UnixStream,
-    detector: TimeoutDetector,
+    detector: FailureDetector,
 }
 
 impl Diagnostics {
@@ -345,7 +351,7 @@ impl Diagnostics {
         Ok((
             Self {
                 reader,
-                detector: TimeoutDetector::default(),
+                detector: FailureDetector::default(),
             },
             stdout,
             stderr,
@@ -369,7 +375,7 @@ impl Diagnostics {
     }
 }
 
-fn failure_message(status: ExitStatus, detector: &TimeoutDetector) -> String {
+fn failure_message(status: ExitStatus, detector: &FailureDetector) -> String {
     // XF_EXIT_CODE in FreeRDP's client/X11/xfreerdp.h. A failed attempt
     // can precede a more specific error (e.g. authentication via a gateway).
     match status.code() {
@@ -379,6 +385,9 @@ fn failure_message(status: ExitStatus, detector: &TimeoutDetector) -> String {
         }
         Some(1 | 3) => "The session timed out due to inactivity. Reconnect to continue.".into(),
         Some(4) => "Sign-in timed out. Please reconnect.".into(),
+        Some(131 | 133 | 141 | 142 | 143 | 147) if detector.certificate_rejected => {
+            "FreeRDP rejected a certificate. Verify the server and gateway names and ask your administrator to confirm certificate trust.".into()
+        }
         Some(131 | 133 | 141 | 142 | 143 | 147) if detector.timed_out => {
             "The connection timed out. Check your network and try again.".into()
         }
@@ -389,10 +398,9 @@ fn failure_message(status: ExitStatus, detector: &TimeoutDetector) -> String {
 }
 
 /// Spawn without a shell, passing all settings (including passwords) through a
-/// pipe, never argv or a file. Drain diagnostics while polling. Certificate validation is
-/// left at FreeRDP's default. The caller owns/reaps the returned child and should
-/// monitor its exit status; stdin is already closed, so interactive prompts are
-/// unavailable. Secrets remain in process memory and are not securely zeroized.
+/// pipe, never argv or a file. The caller drains diagnostics and reaps the child.
+/// FreeRDP rejects untrusted certificates without an interactive prompt.
+/// Secrets remain in process memory and are not securely zeroized.
 pub fn connect(
     profile: Profile,
     password: String,
@@ -510,8 +518,20 @@ mod tests {
     }
 
     #[test]
+    fn certificate_rejection_requires_explicit_evidence() {
+        let mut detector = FailureDetector::default();
+        detector.scan(b"private name: ERRCONNECT_TLS_CONNECT_FAILED");
+        assert!(!detector.certificate_rejected);
+        detector.scan(b"certificate not tru");
+        detector.scan(b"sted, aborting.");
+        let message = failure_message(exit(143), &detector);
+        assert!(message.contains("rejected a certificate"));
+        assert!(!message.contains("private name"));
+    }
+
+    #[test]
     fn timeout_exit_codes_are_distinct() {
-        let mut detector = TimeoutDetector::default();
+        let mut detector = FailureDetector::default();
         assert!(failure_message(exit(3), &detector).contains("inactivity"));
         assert!(failure_message(exit(4), &detector).contains("Sign-in timed out"));
         assert!(failure_message(exit(141), &detector).contains("FreeRDP exited"));
@@ -521,7 +541,7 @@ mod tests {
 
     #[test]
     fn disconnect_only_confirms_inactivity_with_idle_evidence() {
-        let mut detector = TimeoutDetector::default();
+        let mut detector = FailureDetector::default();
         let message = failure_message(exit(1), &detector);
         assert!(message.contains("may have timed out due to inactivity"));
         assert!(!message.contains("credentials"));
@@ -529,17 +549,17 @@ mod tests {
         assert_eq!(failure_message(exit(1), &detector), message);
         detector.scan(b"private data: ERRINFO_IDLE_");
         detector.scan(b"TIMEOUT [0x00000003]");
-        let confirmed = failure_message(exit(3), &TimeoutDetector::default());
+        let confirmed = failure_message(exit(3), &FailureDetector::default());
         assert_eq!(failure_message(exit(1), &detector), confirmed);
 
-        let mut detector = TimeoutDetector::default();
+        let mut detector = FailureDetector::default();
         detector.scan(b"The idle session limit timer on the server has elapsed.");
         assert_eq!(failure_message(exit(1), &detector), confirmed);
     }
 
     #[test]
     fn detects_split_timeout_without_exposing_output() {
-        let mut detector = TimeoutDetector::default();
+        let mut detector = FailureDetector::default();
         detector.scan(b"timeout: 9000 ms, TCP_USER_TIMEOUT, connection refused");
         assert!(!detector.timed_out);
         detector.scan(b"secret host: Connection TIM");
@@ -550,7 +570,7 @@ mod tests {
             "timeout [9000ms] exceeded",
             "HTTP_STATUS_GATEWAY_TIMEOUT",
         ] {
-            let mut detector = TimeoutDetector::default();
+            let mut detector = FailureDetector::default();
             detector.scan(message.as_bytes());
             assert!(detector.timed_out);
         }
@@ -671,6 +691,7 @@ mod tests {
         let options = connection_options(&p, "remote,password", "").unwrap();
         assert!(!options.iter().any(|arg| arg.starts_with("/gateway:")));
         assert!(options.contains(&"/p:remote,password".into()));
+        assert!(options.contains(&"/cert:deny".into()));
     }
 
     #[test]
@@ -714,13 +735,17 @@ mod tests {
                 "/p:secret,one",
                 "/gateway:g:gateway:443,u:user,d:domain,type:rpc,usage-method:direct,p:secret:two with spaces",
                 "/load-balance-info:tsv://MS Terminal Services Plugin.1.Standard",
+                "/cert:deny",
                 "+clipboard",
                 "+dynamic-resolution",
                 "/size:100%",
                 "/audio-mode:0",
             ]
         );
-        assert!(!options.iter().any(|option| option.starts_with("/cert:")));
+        assert_eq!(
+            options.iter().filter(|o| o.starts_with("/cert:")).count(),
+            1
+        );
     }
 
     #[test]
