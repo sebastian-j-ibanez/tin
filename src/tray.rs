@@ -107,7 +107,15 @@ impl Command {
     fn enabled(self, phase: Option<Phase>) -> bool {
         match self {
             Self::Connect => phase.is_none(),
-            Self::Disconnect => phase == Some(Phase::Running),
+            Self::Disconnect => matches!(
+                phase,
+                Some(
+                    Phase::Connecting
+                        | Phase::WaitingForWindow
+                        | Phase::DetectionUnavailable
+                        | Phase::WindowOpen
+                )
+            ),
             _ => true,
         }
     }
@@ -277,10 +285,6 @@ pub async fn run(view: Entity<Tin>, cx: &mut AsyncApp) {
         {
             // Background actions need a window only for input or confirmation.
             let show = view.update(cx, |tin, cx| match command {
-                Command::Connect => {
-                    tin.start_session(None, cx);
-                    tin.session.is_none()
-                }
                 Command::Quit if !tin.dirty(cx) && !tin.credentials_busy() && !tin.dialog_busy => {
                     cx.quit();
                     false
@@ -292,11 +296,12 @@ pub async fn run(view: Entity<Tin>, cx: &mut AsyncApp) {
                     return;
                 };
                 launcher = window;
-                if matches!(command, Command::Quit) {
-                    let _ = launcher.update(cx, |tin, window, cx| {
-                        tin.request_action(PendingAction::Quit, window, cx)
-                    });
-                }
+                // Open the launcher before starting so Cancel and errors remain visible.
+                let _ = launcher.update(cx, |tin, window, cx| match command {
+                    Command::Connect => tin.connect(&Connect, window, cx),
+                    Command::Quit => tin.request_action(PendingAction::Quit, window, cx),
+                    _ => {}
+                });
             }
         }
         if event.is_err() {
@@ -321,8 +326,10 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::Show)));
         for (phase, connect, disconnect) in [
             (None, true, false),
-            (Some(Phase::Connecting), false, false),
-            (Some(Phase::Running), false, true),
+            (Some(Phase::Connecting), false, true),
+            (Some(Phase::WaitingForWindow), false, true),
+            (Some(Phase::DetectionUnavailable), false, true),
+            (Some(Phase::WindowOpen), false, true),
             (
                 Some(Phase::Disconnecting(std::time::Instant::now())),
                 false,

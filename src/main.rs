@@ -106,17 +106,23 @@ struct Session {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Connecting,
-    Running,
+    WaitingForWindow,
+    DetectionUnavailable,
+    WindowOpen,
     Disconnecting(Instant),
 }
 
 impl Session {
-    fn started(&mut self) -> bool {
-        if self.phase != Phase::Connecting {
-            return false;
-        }
-        self.phase = Phase::Running;
-        true
+    // Window presence is a UI hint, never proof of successful authentication.
+    fn observe(&mut self, event: WindowEvent) -> bool {
+        use Phase::*;
+        self.phase = match (self.phase, event) {
+            (Connecting, WindowEvent::Delayed) => WaitingForWindow,
+            (Connecting | WaitingForWindow, WindowEvent::Unavailable) => DetectionUnavailable,
+            (Connecting | WaitingForWindow, WindowEvent::Visible) => WindowOpen,
+            _ => return false,
+        };
+        self.phase == WindowOpen
     }
 
     fn disconnect(&mut self) {
@@ -126,8 +132,15 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WindowEvent {
+    Delayed,
+    Unavailable,
+    Visible,
+}
+
 enum SessionEvent {
-    Started { window_seen: bool },
+    Window(WindowEvent),
     Ended(String),
     Failed(String),
 }
@@ -334,10 +347,6 @@ impl Tin {
     }
 
     fn connect(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_session(Some(window), cx);
-    }
-
-    fn start_session(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.session.is_some()
             || self.credentials_busy()
             || self.dialog_busy
@@ -363,11 +372,7 @@ impl Tin {
             self.gateway_password.read(cx).value()
         };
         if password.is_empty() || (!profile.gateway.is_empty() && gateway_password.is_empty()) {
-            if let Some(window) = window {
-                self.select_tab(ui::SettingsTab::Credentials, window, cx);
-            } else {
-                self.active_tab = ui::SettingsTab::Credentials;
-            }
+            self.select_tab(ui::SettingsTab::Credentials, window, cx);
             self.status = "Enter both passwords, or use the same password for the gateway.".into();
             self.is_error = true;
             cx.notify();
@@ -375,10 +380,7 @@ impl Tin {
         }
         if !self.remember_password {
             for input in [&self.password, &self.gateway_password] {
-                input.update(cx, |input, cx| match window.as_deref() {
-                    Some(window) => input.clear(window, cx),
-                    None => input.set_value(String::new(), cx),
-                });
+                input.update(cx, |input, cx| input.clear(window, cx));
             }
         }
         self.status.clear();
@@ -423,23 +425,34 @@ impl Tin {
                     };
                 // Observe startup independently so an unresponsive display cannot
                 // prevent the process worker from killing and reaping FreeRDP.
-                let started = sender.clone();
+                let observer = sender.clone();
                 let pid = child.id();
                 executor
                     .clone()
                     .spawn(async move {
                         let window_seen = connection::wait_for_window(pid, &done, &executor).await;
                         if !done.load(Ordering::Acquire) {
-                            let _ = started.try_send(SessionEvent::Started { window_seen });
+                            let event = if window_seen {
+                                WindowEvent::Visible
+                            } else {
+                                WindowEvent::Unavailable
+                            };
+                            let _ = observer.try_send(SessionEvent::Window(event));
                         }
                     })
                     .detach();
+                // Independent of X11 replies, which can themselves stall.
+                let mut deadline = Some(Instant::now() + Duration::from_secs(20));
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         let _ = child.kill();
                         let _ = child.wait();
                         let _ = sender.try_send(SessionEvent::Ended("Disconnected.".into()));
                         return;
+                    }
+                    if deadline.is_some_and(|time| Instant::now() >= time) {
+                        deadline = None;
+                        let _ = sender.try_send(SessionEvent::Window(WindowEvent::Delayed));
                     }
                     diagnostics.drain();
                     match child.try_wait() {
@@ -471,27 +484,26 @@ impl Tin {
             cx.notify();
             return;
         }
-        let launcher = window.as_deref().map(Window::window_handle);
+        let launcher = window.window_handle();
         cx.spawn(async move |this, cx| {
             let result = loop {
                 match receiver.recv().await {
-                    Ok(SessionEvent::Started { window_seen }) => {
+                    Ok(SessionEvent::Window(event)) => {
                         let Ok(hide) = this.update(cx, |this, cx| {
-                            if !this.session.as_mut().is_some_and(Session::started) {
-                                return false;
-                            }
+                            let visible = this.session.as_mut().is_some_and(|s| s.observe(event));
                             cx.notify();
-                            window_seen
+                            visible
                                 && this.tray_available
                                 && this.pending_action.is_none()
                                 && !this.dialog_busy
+                                && this.name_edit.is_none()
                                 && cx
                                     .global::<launcher::Settings>()
                                     .minimize_to_tray_on_connect
                         }) else {
                             return;
                         };
-                        if hide && let Some(launcher) = launcher {
+                        if hide {
                             let _ = launcher.update(cx, |_, window, _| window.remove_window());
                         }
                     }
@@ -634,6 +646,25 @@ mod session_tests {
     use super::*;
 
     #[test]
+    fn only_a_window_can_trigger_minimization() {
+        let mut session = Session {
+            stop: Arc::new(AtomicBool::new(false)),
+            phase: Phase::Connecting,
+        };
+        assert!(!session.observe(WindowEvent::Delayed));
+        assert!(session.phase == Phase::WaitingForWindow);
+        assert!(session.observe(WindowEvent::Visible));
+        assert!(!session.observe(WindowEvent::Delayed));
+        assert!(session.phase == Phase::WindowOpen);
+        session.phase = Phase::Connecting;
+        assert!(!session.observe(WindowEvent::Unavailable));
+        assert!(!session.observe(WindowEvent::Delayed));
+        assert!(session.phase == Phase::DetectionUnavailable);
+        session.disconnect();
+        assert!(session.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn startup_cannot_undo_disconnect() {
         let mut session = Session {
             stop: Arc::new(AtomicBool::new(false)),
@@ -643,7 +674,13 @@ mod session_tests {
         let stopping = session.phase;
         assert!(matches!(stopping, Phase::Disconnecting(_)));
         assert!(session.stop.load(Ordering::Relaxed));
-        assert!(!session.started());
+        for event in [
+            WindowEvent::Delayed,
+            WindowEvent::Unavailable,
+            WindowEvent::Visible,
+        ] {
+            assert!(!session.observe(event));
+        }
         session.disconnect();
         assert!(session.phase == stopping);
     }

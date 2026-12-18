@@ -471,9 +471,11 @@ pub async fn wait_for_window(
         return false;
     }
 
-    // Limit polling if the window manager omits process IDs.
+    // Continue observing late windows at a lower rate. Forget IDs once
+    // windows disappear so a recycled ID cannot hide the desktop.
     let mut other_windows = std::collections::HashSet::new();
-    for _ in 0..100 {
+    let start = std::time::Instant::now();
+    loop {
         if done.load(Ordering::Acquire) {
             return false;
         }
@@ -487,6 +489,8 @@ pub async fn wait_for_window(
         let Some(windows) = list.value32() else {
             return false;
         };
+        let windows: std::collections::HashSet<_> = windows.collect();
+        other_windows.retain(|id| windows.contains(id));
         for window in windows {
             if other_windows.contains(&window) {
                 continue;
@@ -502,9 +506,13 @@ pub async fn wait_for_window(
                 other_windows.insert(window);
             }
         }
-        executor.timer(Duration::from_millis(200)).await;
+        let delay = if start.elapsed() < Duration::from_secs(20) {
+            200
+        } else {
+            2000
+        };
+        executor.timer(Duration::from_millis(delay)).await;
     }
-    false
 }
 
 #[cfg(test)]

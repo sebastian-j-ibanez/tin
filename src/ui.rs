@@ -340,7 +340,17 @@ impl Tin {
     fn sidebar_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
         let phase = self.session.as_ref().map(|session| session.phase);
-        let running = matches!(phase, Some(Phase::Running | Phase::Disconnecting(_)));
+        let running = matches!(phase, Some(Phase::WindowOpen | Phase::Disconnecting(_)));
+        let startup = match phase {
+            Some(Phase::Connecting) => Some("Starting FreeRDP…"),
+            Some(Phase::WaitingForWindow) => {
+                Some("Still waiting for the remote window. You can cancel or keep waiting.")
+            }
+            Some(Phase::DetectionUnavailable) => Some(
+                "FreeRDP is running. Tin can’t detect its window. Check your desktop or stop FreeRDP.",
+            ),
+            _ => None,
+        };
         let changing = matches!(phase, Some(Phase::Connecting | Phase::Disconnecting(_)));
         let busy = self.keyring == crate::KeyringState::Updating || self.dialog_busy;
         let save_button = if self.can_save_profile(cx) {
@@ -368,6 +378,7 @@ impl Tin {
             .p_4()
             .border_t_1()
             .border_color(rgb(colors.border))
+            .when_some(startup, |footer, text| footer.child(note(colors, text)))
             .when(!self.status.is_empty(), |footer| {
                 footer.child(
                     div()
@@ -433,8 +444,9 @@ impl Tin {
                 )
                 .child(match phase {
                     None => "Connect",
-                    Some(Phase::Connecting) => "Connecting",
-                    Some(Phase::Running) => "Disconnect",
+                    Some(Phase::Connecting | Phase::WaitingForWindow) => "Connecting",
+                    Some(Phase::DetectionUnavailable) => "Stop FreeRDP",
+                    Some(Phase::WindowOpen) => "Disconnect",
                     Some(Phase::Disconnecting(_)) => "Disconnecting",
                 })
                 .when(changing, |button| button.child(throbber(action_text)))
