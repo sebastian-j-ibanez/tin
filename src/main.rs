@@ -457,10 +457,9 @@ impl Tin {
                     diagnostics.drain();
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            let event = if status.success() {
-                                SessionEvent::Ended("Session ended.".into())
-                            } else {
-                                SessionEvent::Failed(diagnostics.failure(status))
+                            let event = match diagnostics.outcome(status) {
+                                Ok(message) => SessionEvent::Ended(message),
+                                Err(message) => SessionEvent::Failed(message),
                             };
                             let _ = sender.try_send(event);
                             return;

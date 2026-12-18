@@ -309,6 +309,8 @@ struct FailureDetector {
     timed_out: bool,
     idle_timeout: bool,
     certificate_rejected: bool,
+    gateway_denied: bool,
+    refused: bool,
 }
 
 impl FailureDetector {
@@ -325,6 +327,10 @@ impl FailureDetector {
         self.certificate_rejected |= text.contains("certificate not trusted, aborting")
             || text.contains("host key verification failed")
             || text.contains("no certificate stored, automatically denying");
+        self.gateway_denied |= text.contains("gateway connection authorization policy")
+            || text.contains("http_status_forbidden")
+            || text.contains("gateway authentication failed");
+        self.refused |= text.contains("connection refused") || text.contains("econnrefused");
         self.timed_out |= text.contains("timed out")
             || text.contains("etimedout")
             || text.contains("errconnect_activation_timeout")
@@ -369,9 +375,13 @@ impl Diagnostics {
         }
     }
 
-    pub fn failure(&mut self, status: ExitStatus) -> String {
+    pub fn outcome(&mut self, status: ExitStatus) -> Result<String, String> {
         self.drain();
-        failure_message(status, &self.detector)
+        match status.code() {
+            Some(0 | 11 | 145) => Ok("Disconnected.".into()),
+            Some(2 | 12) => Ok("Signed out of the remote session.".into()),
+            _ => Err(failure_message(status, &self.detector)),
+        }
     }
 }
 
@@ -388,12 +398,30 @@ fn failure_message(status: ExitStatus, detector: &FailureDetector) -> String {
         Some(131 | 133 | 141 | 142 | 143 | 147) if detector.certificate_rejected => {
             "FreeRDP rejected a certificate. Verify the server and gateway names and ask your administrator to confirm certificate trust.".into()
         }
+        Some(131 | 132 | 133 | 134 | 141 | 142 | 143 | 147 | 155) if detector.gateway_denied => {
+            "The gateway denied access. Check your gateway credentials and access permissions.".into()
+        }
         Some(131 | 133 | 141 | 142 | 143 | 147) if detector.timed_out => {
             "The connection timed out. Check your network and try again.".into()
         }
-        _ => format!(
-            "FreeRDP exited ({status}). Check credentials, network, and certificate trust. Output is not retained."
-        ),
+        Some(131 | 141 | 147) if detector.refused => "Connection refused. Check the host, port and remote desktop service.".into(),
+        Some(5) => "Another connection replaced this session.".into(),
+        Some(7 | 8 | 9 | 144 | 155 | 158) => "Access denied. Check remote desktop and gateway permissions.".into(),
+        Some(10 | 132 | 134 | 154 | 159) => "Sign-in failed. Check the username, domain and passwords for the server and any gateway.".into(),
+        Some(128) => "FreeRDP rejected a connection option. Check that xfreerdp3 supports your settings.".into(),
+        Some(133 | 130) => "RDP negotiation failed. Check the port and the server’s security requirements.".into(),
+        Some(135) => "The account is locked. Contact your administrator before retrying.".into(),
+        Some(139 | 140) => "DNS lookup failed. Check the server and gateway names and your VPN connection.".into(),
+        Some(131 | 141) => "Could not reach the server or gateway. Check the address, port and network connection.".into(),
+        Some(142 | 147) => "The network connection was interrupted. Check your network and gateway, then reconnect.".into(),
+        Some(143) => "TLS negotiation failed. Check the server name, certificate trust and TLS configuration.".into(),
+        Some(148 | 149 | 152) => "Change your account password before signing in again.".into(),
+        Some(150) => "Could not reach the domain controller. Check your network and VPN.".into(),
+        Some(151 | 153 | 156 | 157) => "Account access is restricted. Contact your administrator.".into(),
+        Some(160) => "The remote computer is starting. Try again shortly.".into(),
+        Some(161) => "The server requires Network Level Authentication (NLA). Check your credentials and server policy.".into(),
+        None => format!("FreeRDP stopped unexpectedly ({status})."),
+        _ => format!("FreeRDP exited ({status})."),
     }
 }
 
@@ -407,15 +435,25 @@ pub fn connect(
     gateway_password: String,
 ) -> Result<(Child, Diagnostics), String> {
     let options = connection_options(&profile, &password, &gateway_password)?;
+    launch(Command::new("xfreerdp3"), options)
+}
+
+fn launch(mut command: Command, options: Vec<String>) -> Result<(Child, Diagnostics), String> {
     let (diagnostics, stdout, stderr) = Diagnostics::open()
         .map_err(|error| format!("Could not open FreeRDP diagnostics: {error}"))?;
-    let mut child = Command::new("xfreerdp3")
+    let mut child = command
         .arg("/args-from:stdin")
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
-        .map_err(|error| format!("Could not start FreeRDP: {error}"))?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => {
+                "Could not find xfreerdp3. Install the FreeRDP 3 X11 client and check your PATH."
+                    .into()
+            }
+            _ => format!("Could not start FreeRDP: {error}"),
+        })?;
     let result = (|| -> io::Result<()> {
         let mut stdin = child.stdin.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "FreeRDP input is unavailable")
@@ -542,9 +580,9 @@ mod tests {
         let mut detector = FailureDetector::default();
         assert!(failure_message(exit(3), &detector).contains("inactivity"));
         assert!(failure_message(exit(4), &detector).contains("Sign-in timed out"));
-        assert!(failure_message(exit(141), &detector).contains("FreeRDP exited"));
+        assert!(failure_message(exit(141), &detector).contains("reach"));
         detector.scan(b"Connection timed out");
-        assert!(failure_message(exit(132), &detector).contains("FreeRDP exited"));
+        assert!(failure_message(exit(132), &detector).contains("Sign-in failed"));
     }
 
     #[test]
@@ -585,6 +623,79 @@ mod tests {
     }
 
     #[test]
+    fn common_exits_preserve_specific_causes_and_unknown_statuses() {
+        let (mut diagnostics, _, _) = Diagnostics::open().unwrap();
+        for (code, hint) in [
+            (132, "Sign-in"),
+            (135, "locked"),
+            (139, "DNS"),
+            (140, "DNS"),
+            (143, "TLS"),
+            (147, "interrupted"),
+            (161, "NLA"),
+            (222, "222"),
+        ] {
+            assert!(diagnostics.outcome(exit(code)).unwrap_err().contains(hint));
+        }
+        for code in [0, 2, 11, 12, 145] {
+            assert!(diagnostics.outcome(exit(code)).is_ok());
+        }
+        assert!(
+            diagnostics
+                .outcome(ExitStatus::from_raw(9))
+                .unwrap_err()
+                .contains("signal")
+        );
+        diagnostics.detector.scan(b"ECONNREFUSED");
+        assert!(
+            diagnostics
+                .outcome(exit(141))
+                .unwrap_err()
+                .contains("refused")
+        );
+        assert!(
+            launch(Command::new("/nonexistent/tin-test/xfreerdp3"), vec![])
+                .err()
+                .unwrap()
+                .contains("Install")
+        );
+    }
+
+    #[test]
+    fn launcher_keeps_secrets_off_argv_and_drains_noisy_output() {
+        let mut fake = Command::new("sh");
+        fake.args([
+            "-c",
+            r#"
+            test "$#" = 1 && test "$1" = /args-from:stdin || exit 201
+            grep -qx '/p:synthetic-secret' || exit 202
+            head -c 524288 /dev/zero
+            printf '\377synthetic-secret gateway authentication failed' >&2
+            exit 132
+        "#,
+            "fake",
+        ]);
+        let options = connection_options(&profile(), "synthetic-secret", "dummy").unwrap();
+        let (mut child, mut diagnostics) = launch(fake, options).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            diagnostics.drain();
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("fake client stalled");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let message = diagnostics.outcome(status).unwrap_err();
+        assert!(message.contains("gateway denied"));
+        assert!(!message.contains("synthetic-secret"));
+    }
+
+    #[test]
     fn drains_both_streams_and_checks_final_output() {
         for stream in ["1", "2"] {
             let (mut diagnostics, stdout, stderr) = Diagnostics::open().unwrap();
@@ -597,7 +708,7 @@ mod tests {
                 .stderr(stderr)
                 .status()
                 .unwrap();
-            let message = diagnostics.failure(status);
+            let message = diagnostics.outcome(status).unwrap_err();
             assert!(message.contains("connection timed out"));
             assert!(!message.contains("private data"));
         }
