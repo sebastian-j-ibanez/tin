@@ -396,49 +396,61 @@ impl Tin {
         // reaps the process when the launcher quits or Disconnect is pressed.
         let executor = cx.background_executor().clone();
         let completed = WorkerDone(done.clone());
-        let worker = std::thread::Builder::new().name("tin-freerdp".into()).spawn(move || {
-            let _completed = completed;
-            let mut child = match connection::connect(profile, password, gateway_password) {
-                Ok(child) => child,
-                Err(error) => { let _ = sender.try_send(SessionEvent::Failed(error)); return; }
-            };
-            // Observe startup independently so an unresponsive display cannot
-            // prevent the process worker from killing and reaping FreeRDP.
-            let started = sender.clone();
-            let pid = child.id();
-            executor.clone().spawn(async move {
-                connection::wait_for_window(pid, &done, &executor).await;
-                if !done.load(Ordering::Acquire) {
-                    let _ = started.try_send(SessionEvent::Started);
-                }
-            }).detach();
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = sender.try_send(SessionEvent::Ended("Disconnected.".into()));
-                    return;
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let event = if status.success() {
-                            SessionEvent::Ended("Session ended.".into())
-                        } else {
-                            SessionEvent::Failed(format!("FreeRDP exited ({status}). Check credentials, network, and certificate trust. Output is not retained."))
-                        };
-                        let _ = sender.try_send(event);
-                        return;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                    Err(error) => {
+        let worker = std::thread::Builder::new()
+            .name("tin-freerdp".into())
+            .spawn(move || {
+                let _completed = completed;
+                let (mut child, mut diagnostics) =
+                    match connection::connect(profile, password, gateway_password) {
+                        Ok(child) => child,
+                        Err(error) => {
+                            let _ = sender.try_send(SessionEvent::Failed(error));
+                            return;
+                        }
+                    };
+                // Observe startup independently so an unresponsive display cannot
+                // prevent the process worker from killing and reaping FreeRDP.
+                let started = sender.clone();
+                let pid = child.id();
+                executor
+                    .clone()
+                    .spawn(async move {
+                        connection::wait_for_window(pid, &done, &executor).await;
+                        if !done.load(Ordering::Acquire) {
+                            let _ = started.try_send(SessionEvent::Started);
+                        }
+                    })
+                    .detach();
+                loop {
+                    if stop.load(Ordering::Relaxed) {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = sender.try_send(SessionEvent::Failed(format!("Could not monitor FreeRDP: {error}")));
+                        let _ = sender.try_send(SessionEvent::Ended("Disconnected.".into()));
                         return;
                     }
+                    diagnostics.drain();
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let event = if status.success() {
+                                SessionEvent::Ended("Session ended.".into())
+                            } else {
+                                SessionEvent::Failed(diagnostics.failure(status))
+                            };
+                            let _ = sender.try_send(event);
+                            return;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(error) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = sender.try_send(SessionEvent::Failed(format!(
+                                "Could not monitor FreeRDP: {error}"
+                            )));
+                            return;
+                        }
+                    }
                 }
-            }
-        });
+            });
         if let Err(error) = worker {
             self.session = None;
             self.status = format!("Could not start connection worker: {error}");

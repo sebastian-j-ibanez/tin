@@ -9,9 +9,11 @@ use std::env;
 use std::fs;
 #[cfg(test)]
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -241,8 +243,97 @@ fn connection_options(
     Ok(options)
 }
 
+// xfreerdp3 reports some timeouts as generic connection errors. Scan both
+// output streams without logging diagnostics or waiting for EOF from helpers.
+#[derive(Default)]
+struct TimeoutDetector {
+    tail: Vec<u8>,
+    timed_out: bool,
+    idle_timeout: bool,
+}
+
+impl TimeoutDetector {
+    fn scan(&mut self, chunk: &[u8]) {
+        if self.idle_timeout {
+            return;
+        }
+        self.tail.extend_from_slice(chunk);
+        self.tail.make_ascii_lowercase();
+        let text = String::from_utf8_lossy(&self.tail);
+        // A connection attempt can time out before a later session goes idle.
+        self.idle_timeout = text.contains("errinfo_idle_timeout")
+            || text.contains("the idle session limit timer on the server has elapsed");
+        self.timed_out |= text.contains("timed out")
+            || text.contains("etimedout")
+            || text.contains("errconnect_activation_timeout")
+            || text.contains("timeout waiting for activation")
+            || text.contains("http_status_gateway_timeout")
+            || text.contains("http_status_request_timeout")
+            || text.contains("ms] exceeded") && text.contains("timeout [");
+        // Allow a diagnostic to straddle two reads.
+        self.tail.drain(..self.tail.len().saturating_sub(64));
+    }
+}
+
+pub struct Diagnostics {
+    reader: UnixStream,
+    detector: TimeoutDetector,
+}
+
+impl Diagnostics {
+    fn open() -> io::Result<(Self, Stdio, Stdio)> {
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let stdout = OwnedFd::from(writer.try_clone()?).into();
+        let stderr = OwnedFd::from(writer).into();
+        Ok((
+            Self {
+                reader,
+                detector: TimeoutDetector::default(),
+            },
+            stdout,
+            stderr,
+        ))
+    }
+
+    pub fn drain(&mut self) {
+        let mut buf = [0; 8192];
+        // Return to the stop check even if the child writes continuously.
+        for _ in 0..128 {
+            match self.reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => self.detector.scan(&buf[..n]),
+            }
+        }
+    }
+
+    pub fn failure(&mut self, status: ExitStatus) -> String {
+        self.drain();
+        failure_message(status, &self.detector)
+    }
+}
+
+fn failure_message(status: ExitStatus, detector: &TimeoutDetector) -> String {
+    // XF_EXIT_CODE in FreeRDP's client/X11/xfreerdp.h. A failed attempt
+    // can precede a more specific error (e.g. authentication via a gateway).
+    match status.code() {
+        Some(1) if !detector.idle_timeout => {
+            "Session disconnected. It may have timed out due to inactivity. Reconnect to continue."
+                .into()
+        }
+        Some(1 | 3) => "The session timed out due to inactivity. Reconnect to continue.".into(),
+        Some(4) => "Sign-in timed out. Please reconnect.".into(),
+        Some(131 | 133 | 141 | 142 | 143 | 147) if detector.timed_out => {
+            "The connection timed out. Check your network and try again.".into()
+        }
+        _ => format!(
+            "FreeRDP exited ({status}). Check credentials, network, and certificate trust. Output is not retained."
+        ),
+    }
+}
+
 /// Spawn without a shell, passing all settings (including passwords) through a
-/// pipe, never argv or a file. Output is discarded and certificate validation is
+/// pipe, never argv or a file. Drain diagnostics while polling. Certificate validation is
 /// left at FreeRDP's default. The caller owns/reaps the returned child and should
 /// monitor its exit status; stdin is already closed, so interactive prompts are
 /// unavailable. Secrets remain in process memory and are not securely zeroized.
@@ -250,13 +341,15 @@ pub fn connect(
     profile: Profile,
     password: String,
     gateway_password: String,
-) -> Result<Child, String> {
+) -> Result<(Child, Diagnostics), String> {
     let options = connection_options(&profile, &password, &gateway_password)?;
+    let (diagnostics, stdout, stderr) = Diagnostics::open()
+        .map_err(|error| format!("Could not open FreeRDP diagnostics: {error}"))?;
     let mut child = Command::new("xfreerdp3")
         .arg("/args-from:stdin")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|error| format!("Could not start FreeRDP: {error}"))?;
     let result = (|| -> io::Result<()> {
@@ -275,7 +368,7 @@ pub fn connect(
         let _ = child.wait();
         return Err(format!("Could not send FreeRDP options: {error}"));
     }
-    Ok(child)
+    Ok((child, diagnostics))
 }
 
 // xfreerdp3 opens an X11 window (also under XWayland). Process creation
@@ -352,6 +445,78 @@ pub async fn wait_for_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::os::unix::process::ExitStatusExt;
+
+    fn exit(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn timeout_exit_codes_are_distinct() {
+        let mut detector = TimeoutDetector::default();
+        assert!(failure_message(exit(3), &detector).contains("inactivity"));
+        assert!(failure_message(exit(4), &detector).contains("Sign-in timed out"));
+        assert!(failure_message(exit(141), &detector).contains("FreeRDP exited"));
+        detector.scan(b"Connection timed out");
+        assert!(failure_message(exit(132), &detector).contains("FreeRDP exited"));
+    }
+
+    #[test]
+    fn disconnect_only_confirms_inactivity_with_idle_evidence() {
+        let mut detector = TimeoutDetector::default();
+        let message = failure_message(exit(1), &detector);
+        assert!(message.contains("may have timed out due to inactivity"));
+        assert!(!message.contains("credentials"));
+        detector.scan(b"Connection timed out");
+        assert_eq!(failure_message(exit(1), &detector), message);
+        detector.scan(b"private data: ERRINFO_IDLE_");
+        detector.scan(b"TIMEOUT [0x00000003]");
+        let confirmed = failure_message(exit(3), &TimeoutDetector::default());
+        assert_eq!(failure_message(exit(1), &detector), confirmed);
+
+        let mut detector = TimeoutDetector::default();
+        detector.scan(b"The idle session limit timer on the server has elapsed.");
+        assert_eq!(failure_message(exit(1), &detector), confirmed);
+    }
+
+    #[test]
+    fn detects_split_timeout_without_exposing_output() {
+        let mut detector = TimeoutDetector::default();
+        detector.scan(b"timeout: 9000 ms, TCP_USER_TIMEOUT, connection refused");
+        assert!(!detector.timed_out);
+        detector.scan(b"secret host: Connection TIM");
+        detector.scan(b"ED OUT [110]");
+        assert!(detector.timed_out);
+        for message in [
+            "ERRCONNECT_ACTIVATION_TIMEOUT",
+            "timeout [9000ms] exceeded",
+            "HTTP_STATUS_GATEWAY_TIMEOUT",
+        ] {
+            let mut detector = TimeoutDetector::default();
+            detector.scan(message.as_bytes());
+            assert!(detector.timed_out);
+        }
+    }
+
+    #[test]
+    fn drains_both_streams_and_checks_final_output() {
+        for stream in ["1", "2"] {
+            let (mut diagnostics, stdout, stderr) = Diagnostics::open().unwrap();
+            let status = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("echo 'private data: Connection timed out' >&{stream}; exit 141"),
+                ])
+                .stdout(stdout)
+                .stderr(stderr)
+                .status()
+                .unwrap();
+            let message = diagnostics.failure(status);
+            assert!(message.contains("connection timed out"));
+            assert!(!message.contains("private data"));
+        }
+    }
 
     fn profile() -> Profile {
         Profile {
