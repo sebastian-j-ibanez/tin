@@ -184,6 +184,26 @@ fn setting(colors: &'static Palette, label: &'static str, value: &'static str) -
         .child(value)
 }
 
+fn desktop_sizes(saved: DesktopSize) -> (Vec<DesktopSize>, Vec<DesktopSize>) {
+    use DesktopSize::{Percent, Pixels};
+    let mut percentages = vec![Percent(75), Percent(90), Percent(100)];
+    let mut resolutions = vec![
+        Pixels(1280, 720),
+        Pixels(1920, 1080),
+        Pixels(2560, 1440),
+        Pixels(3840, 2160),
+    ];
+    // Keep imported sizes available even after the user selects a preset.
+    let row = match saved {
+        Percent(_) => &mut percentages,
+        Pixels(_, _) => &mut resolutions,
+    };
+    if !row.contains(&saved) {
+        row.push(saved);
+    }
+    (percentages, resolutions)
+}
+
 fn choices<T: Copy + Eq + 'static, L: Into<gpui::SharedString>>(
     label: &'static str,
     current: T,
@@ -644,23 +664,21 @@ impl Tin {
 
     fn desktop_page(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
-        use DesktopSize::{Percent, Pixels};
         let d = self.desktop;
-        let mut sizes = vec![
-            Percent(75),
-            Percent(90),
-            Percent(100),
-            Pixels(1280, 720),
-            Pixels(1920, 1080),
-            Pixels(2560, 1440),
-            Pixels(3840, 2160),
-        ];
-        let mut scales = vec![None, Some(100), Some(125), Some(150), Some(175), Some(200)];
-        // Keep non-preset values from imported profiles available while editing.
         let saved = self.store.active().settings.desktop;
-        if !sizes.contains(&saved.size) {
-            sizes.push(saved.size);
-        }
+        let (percentages, resolutions) = desktop_sizes(saved.size);
+        let size_row = |label, sizes: Vec<DesktopSize>, cx: &mut Context<Self>| {
+            choices(
+                label,
+                d.size,
+                sizes
+                    .into_iter()
+                    .map(|size| (size, size.to_string().replace('x', "×"))),
+                |this, size, _| this.desktop.size = size,
+                cx,
+            )
+        };
+        let mut scales = vec![None, Some(100), Some(125), Some(150), Some(175), Some(200)];
         if !scales.contains(&saved.scale) {
             scales.push(saved.scale);
         }
@@ -678,17 +696,19 @@ impl Tin {
                         |this, v, _| this.desktop.dynamic = v,
                         cx,
                     ))
-                    .child(choices(
-                        if d.dynamic {
-                            "Initial desktop size"
-                        } else {
-                            "Desktop size"
-                        },
-                        d.size,
-                        sizes
-                            .into_iter()
-                            .map(|size| (size, size.to_string().replace('x', "×"))),
-                        |this, v, _| this.desktop.size = v,
+                    .child(note(colors, if d.dynamic {
+                        "The remote desktop resizes with the window. Choose a starting size below."
+                    } else {
+                        "The remote desktop keeps the selected size when you resize the window."
+                    }))
+                    .child(size_row(
+                        if d.dynamic { "Initial size (% of local screen)" } else { "Fixed size (% of local screen)" },
+                        percentages,
+                        cx,
+                    ))
+                    .child(size_row(
+                        if d.dynamic { "Initial size (pixels)" } else { "Fixed size (pixels)" },
+                        resolutions,
                         cx,
                     ))
                     .child(choices(
@@ -1016,6 +1036,29 @@ impl Render for Tin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_sizes_keep_saved_values_in_their_own_row_once() {
+        use DesktopSize::{Percent, Pixels};
+        for saved in [
+            Percent(85),
+            Percent(100),
+            Pixels(1366, 768),
+            Pixels(1920, 1080),
+        ] {
+            let (percentages, resolutions) = desktop_sizes(saved);
+            assert!(percentages.iter().all(|size| matches!(size, Percent(_))));
+            assert!(resolutions.iter().all(|size| matches!(size, Pixels(_, _))));
+            assert_eq!(
+                percentages
+                    .into_iter()
+                    .chain(resolutions)
+                    .filter(|size| *size == saved)
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn tab_cycle_follows_sidebar_in_both_directions() {
