@@ -5,6 +5,7 @@ mod connection;
 mod credentials;
 mod desktop;
 mod file_picker;
+mod gateway;
 mod input;
 mod launcher;
 mod logo;
@@ -78,6 +79,7 @@ struct Tin {
     _input_observers: Vec<gpui::Subscription>,
     active_tab: ui::SettingsTab,
     desktop: desktop::Desktop,
+    gateway_options: gateway::GatewayOptions,
     focus_handle: gpui::FocusHandle,
     server: Entity<TextInput>,
     username: Entity<TextInput>,
@@ -189,6 +191,7 @@ impl Tin {
             _input_observers: vec![],
             active_tab: ui::SettingsTab::Network,
             desktop: profile.desktop,
+            gateway_options: profile.gateway_options,
             focus_handle: cx.focus_handle(),
             server: cx
                 .new(|cx| TextInput::new(profile.server, "Remote server or host:port", false, cx)),
@@ -290,6 +293,7 @@ impl Tin {
     fn profile(&self, cx: &App) -> Profile {
         Profile {
             desktop: self.desktop,
+            gateway_options: self.gateway_options,
             server: self.server.read(cx).value(),
             username: self.username.read(cx).value(),
             gateway: self.gateway.read(cx).value(),
@@ -345,18 +349,6 @@ impl Tin {
             cx.notify();
             return;
         }
-        if !profile.gateway.is_empty() && gateway_password.contains(',') {
-            if let Some(window) = window {
-                self.select_tab(ui::SettingsTab::Credentials, window, cx);
-            } else {
-                self.active_tab = ui::SettingsTab::Credentials;
-            }
-            self.status = "Gateway passwords containing commas are not supported yet.".into();
-            self.is_error = true;
-            cx.notify();
-            return;
-        }
-
         if !self.remember_password {
             for input in [&self.password, &self.gateway_password] {
                 input.update(cx, |input, cx| match window.as_deref() {

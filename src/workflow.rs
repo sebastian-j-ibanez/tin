@@ -483,6 +483,7 @@ impl Tin {
         self.gateway_password
             .update(cx, |input, cx| input.clear(window, cx));
         self.desktop = profile.desktop;
+        self.gateway_options = profile.gateway_options;
         self.same_password = self.store.active().same_password;
         self.remember_password = false;
         self.import_warnings.clear();

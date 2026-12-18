@@ -4,7 +4,7 @@
 //! installed xfreerdp3(1) manual. A successful `connect` means the process was
 //! started and its options written, not that authentication succeeded.
 
-use crate::desktop::Desktop;
+use crate::{desktop::Desktop, gateway::GatewayOptions};
 use std::env;
 use std::fs;
 #[cfg(test)]
@@ -29,6 +29,7 @@ pub struct Profile {
     /// May include a domain prefix, for example `DOMAIN\user`.
     pub username: String,
     pub gateway: String,
+    pub gateway_options: GatewayOptions,
     pub gateway_username: String,
     /// Optional: leave empty when the gateway account does not need a domain.
     pub gateway_domain: String,
@@ -52,10 +53,7 @@ impl Profile {
                 return Err(format!("{name} is required"));
             }
         }
-        if !self.gateway.is_empty() && self.gateway_username.trim().is_empty() {
-            return Err("Gateway username is required".into());
-        }
-        Ok(())
+        self.validate_gateway()
     }
 
     fn fields(&self) -> [(&str, &str); 6] {
@@ -74,12 +72,9 @@ impl Profile {
         for (_, value) in self.fields() {
             validate_line(value)?;
         }
-        // These three values are embedded in FreeRDP's composite gateway option.
-        if [&self.gateway, &self.gateway_username, &self.gateway_domain]
-            .iter()
-            .any(|value| value.contains(','))
-        {
-            return Err("Gateway settings must not contain commas".into());
+        // Never persist a composite gateway argument pasted into the host field.
+        if self.gateway.contains(',') {
+            return Err("Enter only a gateway host and optional port.".into());
         }
         Ok(())
     }
@@ -91,6 +86,14 @@ impl Profile {
             text.push_str(name);
             text.push('=');
             text.push_str(value);
+            text.push('\n');
+        }
+        if self.gateway_options != GatewayOptions::default() {
+            text.push_str("gateway_options=");
+            text.push_str(
+                &serde_json::to_string(&self.gateway_options)
+                    .map_err(|_| "Could not encode gateway settings")?,
+            );
             text.push('\n');
         }
         if self.desktop != Desktop::default() {
@@ -120,6 +123,12 @@ impl Profile {
                 return Err("Duplicate profile field".into());
             }
             let target = match key {
+                "gateway_options" => {
+                    validate_line(value)?;
+                    profile.gateway_options =
+                        serde_json::from_str(value).map_err(|_| "Invalid gateway settings")?;
+                    continue;
+                }
                 "desktop" => {
                     validate_line(value)?;
                     profile.desktop =
@@ -204,6 +213,60 @@ fn config_path(xdg: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, Strin
     Ok(base.join("tin/profile.conf"))
 }
 
+pub(crate) fn address_with_port(address: &str, separate_port: &str) -> Result<String, String> {
+    let invalid = || "Invalid RDP server or gateway address".to_string();
+    if address.is_empty()
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+        || address.contains([',', '/', '\\', '\'', '"'])
+    {
+        return Err(invalid());
+    }
+    let (host, embedded_port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or_else(invalid)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':').ok_or_else(invalid)?)
+        };
+        (format!("[{host}]"), port)
+    } else if address.matches(':').count() > 1 {
+        address
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid())?;
+        (format!("[{address}]"), None)
+    } else if let Some((host, port)) = address.split_once(':') {
+        (host.to_owned(), Some(port))
+    } else {
+        (address.to_owned(), None)
+    };
+    if host.is_empty() || host.contains(['[', ']']) && !host.starts_with('[') {
+        return Err(invalid());
+    }
+    let parse_port = |p: &str| -> Result<u16, String> {
+        if !p.bytes().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid RDP server port".into());
+        }
+        p.parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| "Invalid RDP server port".into())
+    };
+    let embedded = embedded_port.map(parse_port).transpose()?;
+    let separate = if separate_port.is_empty() {
+        None
+    } else {
+        Some(parse_port(separate_port)?)
+    };
+    if embedded.zip(separate).is_some_and(|(a, b)| a != b) {
+        return Err("Conflicting RDP server ports".into());
+    }
+    Ok(match separate.or(embedded) {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    })
+}
+
 fn validate_line(value: &str) -> Result<(), String> {
     if value.contains(['\n', '\r', '\0']) {
         // Never interpolate the offending value: it may be a password.
@@ -221,20 +284,13 @@ fn connection_options(
     profile.validate()?;
     validate_line(password)?;
     validate_line(gateway_password)?;
-    // The local manual doesn't document escaping composite-option delimiters.
-    if !profile.gateway.is_empty() && gateway_password.contains(',') {
-        return Err("Gateway passwords containing commas are not supported yet".into());
-    }
     let mut options = vec![
         format!("/v:{}", profile.server),
         format!("/u:{}", profile.username),
         format!("/p:{password}"),
     ];
     if !profile.gateway.is_empty() {
-        options.push(format!(
-            "/gateway:g:{},u:{},d:{},type:rpc,p:{gateway_password}",
-            profile.gateway, profile.gateway_username, profile.gateway_domain
-        ));
+        options.push(profile.gateway_option(gateway_password)?);
     }
     if !profile.load_balance_info.is_empty() {
         options.push(format!("/load-balance-info:{}", profile.load_balance_info));
@@ -639,19 +695,10 @@ mod tests {
                 assert!(!error.contains(invalid));
             }
         }
-        for index in 0..3 {
-            let mut p = profile();
-            [
-                &mut p.gateway,
-                &mut p.gateway_username,
-                &mut p.gateway_domain,
-            ]
-            .into_iter()
-            .nth(index)
-            .unwrap()
-            .push_str(",p:injected");
-            assert!(p.validate().is_err());
-        }
+        let mut p = profile();
+        p.gateway.push_str(",p:injected");
+        assert!(p.validate().is_err());
+        assert!(p.encode().is_err());
     }
 
     #[test]
@@ -665,7 +712,7 @@ mod tests {
                 "/v:server:3389",
                 r"/u:DOMAIN\user",
                 "/p:secret,one",
-                "/gateway:g:gateway:443,u:user,d:domain,type:rpc,p:secret:two with spaces",
+                "/gateway:g:gateway:443,u:user,d:domain,type:rpc,usage-method:direct,p:secret:two with spaces",
                 "/load-balance-info:tsv://MS Terminal Services Plugin.1.Standard",
                 "+clipboard",
                 "+dynamic-resolution",
@@ -674,9 +721,87 @@ mod tests {
             ]
         );
         assert!(!options.iter().any(|option| option.starts_with("/cert:")));
-        let error = connection_options(&profile(), "ok", "secret,two").unwrap_err();
-        assert!(error.contains("commas"));
-        assert!(!error.contains("secret,two"));
+    }
+
+    #[test]
+    fn gateway_preferences_preserve_legacy_profiles_and_round_trip() {
+        use crate::gateway::{Route, Transport};
+        let legacy = "tin-profile-v1\nserver=host\nusername=test\ngateway=gw\ngateway_username=user\ngateway_domain=\nload_balance_info=route\n";
+        let mut p = Profile::decode(legacy).unwrap();
+        assert_eq!(p.encode().unwrap(), legacy);
+        assert_eq!(p.gateway_options, GatewayOptions::default());
+        for (transport, name) in [
+            (Transport::Rpc, "rpc"),
+            (Transport::Auto, "auto"),
+            (Transport::Http, "http"),
+        ] {
+            for (route, usage) in [(Route::Always, "direct"), (Route::DirectFirst, "detect")] {
+                p.gateway_options = GatewayOptions { transport, route };
+                let restored = Profile::decode(&p.encode().unwrap()).unwrap();
+                assert_eq!(restored, p);
+                let options = connection_options(&restored, "remote", "gateway").unwrap();
+                assert_eq!(
+                    options[3],
+                    format!("/gateway:g:gw,u:user,type:{name},usage-method:{usage},p:gateway")
+                );
+                assert_eq!(options[4], "/load-balance-info:route");
+            }
+        }
+        for invalid in [
+            "{}",
+            r#"{"transport":"other","route":"always"}"#,
+            r#"{"transport":"rpc","route":"always","password":"secret"}"#,
+        ] {
+            assert!(Profile::decode(&format!("{legacy}gateway_options={invalid}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn gateway_escapes_each_field_once_and_keeps_remote_password_literal() {
+        let mut p = profile();
+        p.gateway_username = r"d,om\O'Neil,one".into();
+        p.gateway_domain = "d,om".into();
+        let shared = r#"a,b\c"'d\"#;
+        let options = connection_options(&p, shared, shared).unwrap();
+        assert_eq!(options[2], format!("/p:{shared}"));
+        assert_eq!(
+            options[3],
+            r#"/gateway:g:gateway:443,u:O\'Neil\,one,d:d\,om,type:rpc,usage-method:direct,p:a\,b\\c\"\'d\\"#
+        );
+        assert!(!p.encode().unwrap().contains(shared));
+    }
+
+    #[test]
+    fn invalid_or_unresolved_gateway_cannot_be_launched() {
+        use crate::gateway::Route;
+        for host in [
+            " ",
+            "host:0",
+            "host:70000",
+            "host\\",
+            "host'",
+            "host\"",
+            "host,g:other",
+        ] {
+            let mut p = profile();
+            p.gateway = host.into();
+            assert!(connection_options(&p, "remote", "gateway").is_err());
+        }
+        for quote in ['\'', '"'] {
+            let mut p = profile();
+            p.gateway_domain.push(quote);
+            assert!(p.validate().is_err());
+            p.gateway_domain.clear();
+            p.gateway_username.push(quote);
+            assert!(p.validate().is_err());
+        }
+        let mut p = profile();
+        p.gateway_options.route = Route::Review;
+        assert!(connection_options(&p, "remote", "gateway").is_err());
+        p.gateway.clear();
+        assert!(p.validate().is_err());
+        p.gateway_options.route = Route::DirectFirst;
+        assert!(p.validate().is_err());
     }
 
     #[test]

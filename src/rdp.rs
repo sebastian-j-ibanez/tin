@@ -1,7 +1,7 @@
 //! Import the supported, nonsecret subset of RDP files. Raw files are never
 //! forwarded to FreeRDP; unknown properties are reported without their values.
 use crate::{
-    connection::Profile,
+    connection::{Profile, address_with_port},
     desktop::{Audio, Desktop, DesktopSize},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,6 +135,7 @@ pub fn parse(bytes: &[u8]) -> Result<ImportResult, String> {
             server,
             username,
             gateway,
+            gateway_options: Default::default(),
             gateway_username,
             gateway_domain,
             load_balance_info,
@@ -243,60 +244,6 @@ fn combine_domain(username: &str, domain: &str) -> Result<String, String> {
         return Err("Invalid RDP domain".into());
     }
     Ok(format!("{domain}\\{username}"))
-}
-
-fn address_with_port(address: &str, separate_port: &str) -> Result<String, String> {
-    let invalid = || "Invalid RDP server or gateway address".to_string();
-    if address.is_empty()
-        || address.chars().any(|c| c.is_whitespace() || c.is_control())
-        || address.contains([',', '/', '\\'])
-    {
-        return Err(invalid());
-    }
-    let (host, embedded_port) = if let Some(rest) = address.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or_else(invalid)?;
-        host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':').ok_or_else(invalid)?)
-        };
-        (format!("[{host}]"), port)
-    } else if address.matches(':').count() > 1 {
-        address
-            .parse::<std::net::Ipv6Addr>()
-            .map_err(|_| invalid())?;
-        (format!("[{address}]"), None)
-    } else if let Some((host, port)) = address.split_once(':') {
-        (host.to_owned(), Some(port))
-    } else {
-        (address.to_owned(), None)
-    };
-    if host.is_empty() || host.contains(['[', ']']) && !host.starts_with('[') {
-        return Err(invalid());
-    }
-    let parse_port = |p: &str| -> Result<u16, String> {
-        if !p.bytes().all(|c| c.is_ascii_digit()) {
-            return Err("Invalid RDP server port".into());
-        }
-        p.parse::<u16>()
-            .ok()
-            .filter(|p| *p != 0)
-            .ok_or_else(|| "Invalid RDP server port".into())
-    };
-    let embedded = embedded_port.map(parse_port).transpose()?;
-    let separate = if separate_port.is_empty() {
-        None
-    } else {
-        Some(parse_port(separate_port)?)
-    };
-    if embedded.zip(separate).is_some_and(|(a, b)| a != b) {
-        return Err("Conflicting RDP server ports".into());
-    }
-    Ok(match separate.or(embedded) {
-        Some(p) => format!("{host}:{p}"),
-        None => host,
-    })
 }
 
 #[cfg(test)]
