@@ -3,6 +3,7 @@
 use crate::{
     connection::{Profile, address_with_port},
     desktop::{Audio, Desktop, DesktopSize},
+    gateway::{GatewayOptions, Route},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -92,33 +93,37 @@ pub fn parse(bytes: &[u8]) -> Result<ImportResult, String> {
     let load_balance_info = take("loadbalanceinfo");
     let usage = take("gatewayusagemethod");
     let server = address_with_port(&address, &port)?;
-    if !gateway.is_empty() {
-        address_with_port(&gateway, "")?;
-    }
     let username = combine_domain(&username, &domain)?;
-    if [&gateway, &gateway_username, &gateway_domain]
-        .iter()
-        .any(|v| v.contains(','))
-    {
-        return Err("Gateway settings must not contain commas".into());
-    }
+    let mut gateway_options = GatewayOptions::default();
     if !usage.is_empty() {
         match usage.parse::<u32>() {
-            Ok(0 | 4) => {
-                gateway.clear();
-            }
-            Ok(1) if gateway.is_empty() => {
-                return Err("RDP file requires a gateway but has no gateway hostname".into());
+            Ok(0 | 4) => gateway.clear(),
+            Ok(1 | 2) if gateway.is_empty() => {
+                return Err(
+                    "RDP file specifies a gateway route but has no gateway hostname".into(),
+                );
             }
             Ok(1) => (),
-            Ok(2 | 3) => {
-                warnings.insert(if gateway.is_empty() {
-                "Gateway fallback/default behavior is unsupported; this profile uses a direct connection".into()
-            } else {
-                "Gateway fallback/default behavior is unsupported; this profile always uses the imported gateway".into()
-            });
+            Ok(2) => {
+                gateway_options.route = Route::DirectFirst;
+                warnings.insert(
+                    "The imported file requests a direct connection attempt before using the gateway.".into(),
+                );
+            }
+            Ok(3) => {
+                gateway_options.route = Route::Review;
+                warnings.insert(
+                    "The imported file uses Windows gateway defaults. Select a route for tin."
+                        .into(),
+                );
             }
             _ => return Err("Invalid gatewayusagemethod".into()),
+        }
+    }
+    if !gateway.is_empty() {
+        gateway = address_with_port(&gateway, "")?;
+        if !gateway_username.trim().is_empty() {
+            crate::gateway::account(&gateway_username, &gateway_domain)?;
         }
     }
     if username.trim().is_empty() {
@@ -135,7 +140,7 @@ pub fn parse(bytes: &[u8]) -> Result<ImportResult, String> {
             server,
             username,
             gateway,
-            gateway_options: Default::default(),
+            gateway_options,
             gateway_username,
             gateway_domain,
             load_balance_info,
@@ -326,6 +331,8 @@ mod tests {
             "server port:i:65536",
             "username:i:123",
             "gatewayhostname:s:host,p:secret",
+            "gatewayhostname:s:gw\ngatewayusername:s:ORG\\secret\ngatewaydomain:s:OTHER",
+            "gatewayhostname:s:gw\ngatewayusername:s:secret\\",
             "username:s:secret\0value",
             "username:s:secret\rvalue",
             "gatewayusagemethod:i:9",
@@ -360,6 +367,8 @@ mod tests {
                 .unwrap();
         assert_eq!(fallback.warnings.len(), 1);
         assert_eq!(fallback.profile.gateway, "gateway");
+        assert_eq!(fallback.profile.gateway_options.route, Route::DirectFirst);
+        assert!(parse(b"full address:s:host\ngatewayusagemethod:i:2").is_err());
         assert_eq!(address_with_port("::1", "3389").unwrap(), "[::1]:3389");
         assert_eq!(
             address_with_port("[::1]:3389", "3389").unwrap(),
@@ -367,6 +376,21 @@ mod tests {
         );
         for invalid in ["host:", "[::1]bad", "host/path", ":3389", "host:abc"] {
             assert!(address_with_port(invalid, "").is_err());
+        }
+    }
+
+    #[test]
+    fn windows_gateway_defaults_require_an_explicit_route_even_after_reopening() {
+        for host in ["", "gw.example"] {
+            let text = format!(
+                "full address:s:host\nusername:s:user\ngatewayhostname:s:{host}\ngatewayusername:s:gwuser\ngatewayusagemethod:i:3"
+            );
+            let imported = parse(text.as_bytes()).unwrap();
+            let mut p = Profile::decode(&imported.profile.encode().unwrap()).unwrap();
+            assert_eq!(p.gateway_options.route, Route::Review);
+            assert!(p.validate().is_err());
+            p.gateway_options.route = Route::Always;
+            assert!(p.validate().is_ok());
         }
     }
 
