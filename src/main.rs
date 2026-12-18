@@ -108,10 +108,12 @@ enum Phase {
 }
 
 impl Session {
-    fn started(&mut self) {
-        if self.phase == Phase::Connecting {
-            self.phase = Phase::Running;
+    fn started(&mut self) -> bool {
+        if self.phase != Phase::Connecting {
+            return false;
         }
+        self.phase = Phase::Running;
+        true
     }
 
     fn disconnect(&mut self) {
@@ -122,7 +124,7 @@ impl Session {
 }
 
 enum SessionEvent {
-    Started,
+    Started { window_seen: bool },
     Ended(String),
     Failed(String),
 }
@@ -415,9 +417,9 @@ impl Tin {
                 executor
                     .clone()
                     .spawn(async move {
-                        connection::wait_for_window(pid, &done, &executor).await;
+                        let window_seen = connection::wait_for_window(pid, &done, &executor).await;
                         if !done.load(Ordering::Acquire) {
-                            let _ = started.try_send(SessionEvent::Started);
+                            let _ = started.try_send(SessionEvent::Started { window_seen });
                         }
                     })
                     .detach();
@@ -458,20 +460,28 @@ impl Tin {
             cx.notify();
             return;
         }
+        let launcher = window.as_deref().map(Window::window_handle);
         cx.spawn(async move |this, cx| {
             let result = loop {
                 match receiver.recv().await {
-                    Ok(SessionEvent::Started) => {
-                        if this
-                            .update(cx, |this, cx| {
-                                if let Some(session) = &mut this.session {
-                                    session.started();
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
+                    Ok(SessionEvent::Started { window_seen }) => {
+                        let Ok(hide) = this.update(cx, |this, cx| {
+                            if !this.session.as_mut().is_some_and(Session::started) {
+                                return false;
+                            }
+                            cx.notify();
+                            window_seen
+                                && this.tray_available
+                                && this.pending_action.is_none()
+                                && !this.dialog_busy
+                                && cx
+                                    .global::<launcher::Settings>()
+                                    .minimize_to_tray_on_connect
+                        }) else {
                             return;
+                        };
+                        if hide && let Some(launcher) = launcher {
+                            let _ = launcher.update(cx, |_, window, _| window.remove_window());
                         }
                     }
                     Ok(SessionEvent::Ended(message)) => break (message, false),
@@ -622,7 +632,7 @@ mod session_tests {
         let stopping = session.phase;
         assert!(matches!(stopping, Phase::Disconnecting(_)));
         assert!(session.stop.load(Ordering::Relaxed));
-        session.started();
+        assert!(!session.started());
         session.disconnect();
         assert!(session.phase == stopping);
     }

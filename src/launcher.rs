@@ -61,6 +61,8 @@ pub struct Settings {
     pub theme: crate::theme::Theme,
     #[serde(default)]
     pub icon_color: IconColor,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimize_to_tray_on_connect: bool,
 }
 
 impl gpui::Global for Settings {}
@@ -216,6 +218,9 @@ mod tests {
         assert_eq!(settings.theme, crate::theme::Theme::Dark);
         assert_eq!(settings.launcher_font, LauncherFont::System);
         assert_eq!(settings.icon_color, IconColor::System);
+        assert!(!settings.minimize_to_tray_on_connect);
+        assert!(!Settings::default().minimize_to_tray_on_connect);
+        settings.minimize_to_tray_on_connect = true;
         settings.icon_color = IconColor::Dark;
         settings.theme = crate::theme::Theme::Light;
         settings.save_to(&file).unwrap();

@@ -45,7 +45,7 @@ Import an `.rdp` file or enter a server in **Network**. Add your username and pa
 
 - **Profiles**: Save and switch between connections.
 - **Desktop**: Adjust resolution, scaling, sound, and clipboard sharing.
-- **Launcher**: Customize the theme, font, and tray icon.
+- **Launcher**: Customize the theme, font, and tray icon. Turn on **Minimize to tray on connection** to hide the launcher when the remote desktop window appears. This is off by default and requires a system tray. Click the tray icon to reopen tin.
 
 ## Uninstall
 

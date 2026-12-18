@@ -377,7 +377,7 @@ pub async fn wait_for_window(
     pid: u32,
     done: &std::sync::atomic::AtomicBool,
     executor: &gpui::BackgroundExecutor,
-) {
+) -> bool {
     use std::{sync::atomic::Ordering, time::Duration};
     use x11rb::{
         connection::Connection,
@@ -387,10 +387,10 @@ pub async fn wait_for_window(
     // Give the process a moment to start even on desktops without EWMH.
     executor.timer(Duration::from_millis(400)).await;
     if done.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let Ok((conn, screen)) = x11rb::connect(None) else {
-        return;
+        return false;
     };
     let root = conn.setup().roots[screen].root;
     let atom = |name: &[u8]| {
@@ -401,27 +401,27 @@ pub async fn wait_for_window(
             .map(|r| r.atom)
     };
     let (Some(clients), Some(owner)) = (atom(b"_NET_CLIENT_LIST"), atom(b"_NET_WM_PID")) else {
-        return;
+        return false;
     };
     if clients == 0 || owner == 0 {
-        return;
+        return false;
     }
 
     // Limit polling if the window manager omits process IDs.
     let mut other_windows = std::collections::HashSet::new();
     for _ in 0..100 {
         if done.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(list) = conn
             .get_property(false, root, clients, AtomEnum::WINDOW, 0, u32::MAX)
             .ok()
             .and_then(|request| request.reply().ok())
         else {
-            return;
+            return false;
         };
         let Some(windows) = list.value32() else {
-            return;
+            return false;
         };
         for window in windows {
             if other_windows.contains(&window) {
@@ -433,13 +433,14 @@ pub async fn wait_for_window(
                 .and_then(|request| request.reply().ok());
             if let Some(id) = property.and_then(|p| p.value32()?.next()) {
                 if id == pid {
-                    return;
+                    return true;
                 }
                 other_windows.insert(window);
             }
         }
         executor.timer(Duration::from_millis(200)).await;
     }
+    false
 }
 
 #[cfg(test)]

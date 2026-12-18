@@ -777,6 +777,17 @@ impl Tin {
                 |this, font, cx| this.update_launcher(cx, |settings| settings.launcher_font = font),
                 cx,
             ))
+            .child(choices(
+                "Minimize to tray on connection",
+                settings.minimize_to_tray_on_connect,
+                [(false, "Off"), (true, "On")],
+                |this, enabled, cx| {
+                    this.update_launcher(cx, |settings| {
+                        settings.minimize_to_tray_on_connect = enabled
+                    })
+                },
+                cx,
+            ))
             .when_some(self.launcher_error.clone(), |page, error| {
                 page.child(div().text_color(rgb(colors.error)).child(error))
             })
