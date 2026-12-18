@@ -138,7 +138,6 @@ impl Tin {
 
     fn discard_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.clean_snapshot.clone();
-        let active_tab = self.active_tab;
         self.open_active(false, window, cx);
         if let Some(saved) = saved.filter(|saved| {
             credentials::identity(&saved.settings)
@@ -152,7 +151,7 @@ impl Tin {
                 .update(cx, |input, cx| input.set_value(saved.gateway_password, cx));
         }
         self.clean_snapshot = Some(self.snapshot(cx));
-        self.select_tab(active_tab, window, cx);
+        self.select_tab(self.active_tab, window, cx);
     }
 
     pub(crate) fn focus_pending(
@@ -188,6 +187,7 @@ impl Tin {
                 }
                 self.store = store;
                 self.open_active(true, window, cx);
+                self.select_tab(self.active_tab, window, cx);
             }
             PendingAction::New => self.start_name(
                 NameEditKind::New {
@@ -491,15 +491,6 @@ impl Tin {
         self.status.clear();
         self.is_error = false;
         self.clean_snapshot = Some(self.snapshot(cx));
-        self.select_tab(
-            if profile.server.is_empty() {
-                SettingsTab::Network
-            } else {
-                SettingsTab::Credentials
-            },
-            window,
-            cx,
-        );
         if load_passwords && profile.validate().is_ok() {
             self.load_passwords(credentials::identity(&profile), cx);
         }

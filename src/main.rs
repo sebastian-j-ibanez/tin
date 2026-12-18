@@ -164,11 +164,6 @@ impl Tin {
         let profile = store.active().settings.clone();
         let load_credentials = !is_error && profile.validate().is_ok();
         let identity = credentials::identity(&profile);
-        let active_tab = if profile.server.is_empty() {
-            ui::SettingsTab::Network
-        } else {
-            ui::SettingsTab::Credentials
-        };
         let storage_error = is_error.then(|| status.clone());
         let store_same_password = store.active().same_password;
         let mut view = Self {
@@ -192,7 +187,7 @@ impl Tin {
             tray_available: false,
             import_warnings: vec![],
             _input_observers: vec![],
-            active_tab,
+            active_tab: ui::SettingsTab::Network,
             desktop: profile.desktop,
             focus_handle: cx.focus_handle(),
             server: cx
