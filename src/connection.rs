@@ -16,12 +16,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEADER: &str = "tin-profile-v1";
-const DEFAULT_LOAD_BALANCE_INFO: &str = "tsv://MS Terminal Services Plugin.1.Standard";
 #[cfg(test)]
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Only nonsecret settings are stored here. Passwords are supplied to `connect`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub desktop: Desktop,
     pub server: String,
@@ -32,20 +31,6 @@ pub struct Profile {
     /// Optional: leave empty when the gateway account does not need a domain.
     pub gateway_domain: String,
     pub load_balance_info: String,
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        Self {
-            desktop: Desktop::default(),
-            server: String::new(),
-            username: String::new(),
-            gateway: String::new(),
-            gateway_username: String::new(),
-            gateway_domain: String::new(),
-            load_balance_info: DEFAULT_LOAD_BALANCE_INFO.into(),
-        }
-    }
 }
 
 impl Profile {
@@ -427,7 +412,7 @@ mod tests {
     #[test]
     fn defaults_and_required_fields() {
         let defaults = Profile::default();
-        assert_eq!(defaults.load_balance_info, DEFAULT_LOAD_BALANCE_INFO);
+        assert!(defaults.load_balance_info.is_empty());
         assert!(defaults.validate().is_err());
         assert!(profile().validate().is_ok());
         for index in [0, 1, 3] {
@@ -505,8 +490,9 @@ mod tests {
 
     #[test]
     fn options_match_alias_and_use_documented_gateway_password() {
-        let options =
-            connection_options(&profile(), "secret,one", "secret:two with spaces").unwrap();
+        let mut p = profile();
+        p.load_balance_info = "tsv://MS Terminal Services Plugin.1.Standard".into();
+        let options = connection_options(&p, "secret,one", "secret:two with spaces").unwrap();
         assert_eq!(
             options,
             vec![
