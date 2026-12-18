@@ -759,7 +759,7 @@ mod tests {
         let saved = remembered();
         let id = credentials::identity(&saved.settings);
         let mut edited = saved.clone();
-        edited.settings.desktop.clipboard = false;
+        edited.settings.desktop.clipboard = crate::desktop::Direction::ToRemote;
         edited.settings.gateway_options.transport = Transport::Http;
         assert!(!credentials::binding_changed(Some(&id), &edited.settings));
         assert!(matches!(

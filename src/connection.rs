@@ -96,14 +96,13 @@ impl Profile {
             );
             text.push('\n');
         }
-        if self.desktop != Desktop::default() {
-            text.push_str("desktop=");
-            text.push_str(
-                &serde_json::to_string(&self.desktop)
-                    .map_err(|_| "Could not encode desktop settings")?,
-            );
-            text.push('\n');
-        }
+        // Older readers enable sharing if the desktop section is omitted.
+        text.push_str("desktop=");
+        text.push_str(
+            &serde_json::to_string(&self.desktop)
+                .map_err(|_| "Could not encode desktop settings")?,
+        );
+        text.push('\n');
         Ok(text)
     }
 
@@ -730,7 +729,7 @@ mod tests {
         use crate::desktop::{Audio, DesktopSize};
         let mut p = profile();
         let legacy = p.encode().unwrap();
-        assert!(!legacy.contains("desktop="));
+        assert!(legacy.contains(r#""clipboard":false"#));
         assert_eq!(
             Profile::decode(&legacy).unwrap().desktop,
             Desktop::default()
@@ -740,7 +739,6 @@ mod tests {
             size: DesktopSize::Pixels(1920, 1080),
             scale: Some(125),
             audio: Audio::Remote,
-            clipboard: false,
             ..Desktop::default()
         };
         let restored = Profile::decode(&p.encode().unwrap()).unwrap();
@@ -855,7 +853,7 @@ mod tests {
                 "/gateway:g:gateway:443,u:user,d:domain,type:rpc,usage-method:direct,p:secret:two with spaces",
                 "/load-balance-info:tsv://MS Terminal Services Plugin.1.Standard",
                 "/cert:deny",
-                "+clipboard",
+                "-clipboard",
                 "+dynamic-resolution",
                 "/size:100%",
                 "/audio-mode:0",
@@ -872,7 +870,7 @@ mod tests {
         use crate::gateway::{Route, Transport};
         let legacy = "tin-profile-v1\nserver=host\nusername=test\ngateway=gw\ngateway_username=user\ngateway_domain=\nload_balance_info=route\n";
         let mut p = Profile::decode(legacy).unwrap();
-        assert_eq!(p.encode().unwrap(), legacy);
+        assert_eq!(Profile::decode(&p.encode().unwrap()).unwrap(), p);
         assert_eq!(p.gateway_options, GatewayOptions::default());
         for (transport, name) in [
             (Transport::Rpc, "rpc"),
@@ -994,10 +992,30 @@ mod tests {
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "FreeRDP failed to enable the gateway"
+                "FreeRDP did not apply the gateway and certificate policy"
             );
-            String::from_utf8(output.stdout).unwrap()
+            let decoded = String::from_utf8(output.stdout).unwrap();
+            let (mask, gateway) = decoded.split_once('\n').unwrap();
+            (mask.to_owned(), gateway.to_owned())
         };
+        // Ask the installed parser for the effective bits, including file access.
+        use crate::desktop::Direction::*;
+        for (data, files, mask) in [
+            (Off, Off, "off"),
+            (ToRemote, Off, "1"),
+            (ToLocal, Off, "16"),
+            (Both, Off, "17"),
+            (ToRemote, ToRemote, "3"),
+            (ToLocal, ToLocal, "48"),
+            (Both, ToLocal, "49"),
+            (Both, ToRemote, "19"),
+            (Both, Both, "51"),
+        ] {
+            let mut p = profile();
+            p.desktop.clipboard = data;
+            p.desktop.clipboard_files = files;
+            assert_eq!(decode(&p, "dummy", "dummy").0, mask);
+        }
         let mut ipv6 = profile();
         ipv6.gateway_domain.clear();
         for (input, host, port) in [
@@ -1007,7 +1025,7 @@ mod tests {
         ] {
             ipv6.gateway = input.into();
             assert_eq!(
-                decode(&ipv6, "dummy", "test"),
+                decode(&ipv6, "dummy", "test").1,
                 format!("{host}\n{port}\nuser\n\n0 1 0\ndummy\ntest")
             );
         }
@@ -1039,7 +1057,7 @@ mod tests {
                     // Exercise both the shared and independent password paths.
                     let remote = if bypass == 0 { password } else { "dummy" };
                     assert_eq!(
-                        decode(&p, remote, password),
+                        decode(&p, remote, password).1,
                         format!(
                             "gw.invalid\n444\nO'Neil,one\nd,om\n{bypass} {flags}\n{remote}\n{password}"
                         )

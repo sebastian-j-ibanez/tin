@@ -203,16 +203,17 @@ fn import_desktop(
             })
             .transpose()
     };
-    for (name, flag) in [
-        ("redirectclipboard", &mut desktop.clipboard),
-        ("dynamic resolution", &mut desktop.dynamic),
-    ] {
-        match integer(name)? {
-            Some(0) => *flag = false,
-            Some(1) => *flag = true,
-            Some(_) => return Err(format!("Invalid RDP value for {name}")),
-            None => (),
+    match integer("redirectclipboard")? {
+        Some(1) => {
+            warnings.insert("This file requests clipboard sharing. It stays off until you choose a direction in Desktop.".into());
         }
+        Some(0) | None => (),
+        _ => return Err("Invalid RDP value for redirectclipboard".into()),
+    }
+    match integer("dynamic resolution")? {
+        Some(0) => desktop.dynamic = false,
+        Some(1) | None => (),
+        _ => return Err("Invalid RDP value for dynamic resolution".into()),
     }
     if let Some(mode) = integer("audiomode")? {
         desktop.audio = match mode {
@@ -304,7 +305,6 @@ mod tests {
                 size: DesktopSize::Pixels(1366, 768),
                 scale: Some(120),
                 dynamic: false,
-                clipboard: false,
                 audio: Audio::Off,
                 ..Desktop::default()
             }
@@ -316,6 +316,21 @@ mod tests {
         assert_eq!(partial.profile.desktop, Desktop::default());
         assert_eq!(partial.warnings.len(), 2);
         assert!(parse(b"full address:s:host\nredirectclipboard:i:3").is_err());
+    }
+
+    #[test]
+    fn import_cannot_enable_clipboard_access() {
+        for value in ["", "\nredirectclipboard:i:0", "\nredirectclipboard:i:1"] {
+            let file = format!("full address:s:host\nusername:s:user{value}");
+            let imported = parse(file.as_bytes()).unwrap();
+            let d = imported.profile.desktop;
+            assert_eq!(d.clipboard, crate::desktop::Direction::Off);
+            assert_eq!(d.clipboard_files, crate::desktop::Direction::Off);
+            assert_eq!(
+                imported.warnings.iter().any(|w| w.contains("clipboard")),
+                value.ends_with('1')
+            );
+        }
     }
 
     #[test]

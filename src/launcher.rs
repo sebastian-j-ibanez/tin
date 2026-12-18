@@ -195,7 +195,10 @@ mod tests {
         store.create("Work", &old).unwrap();
         let settings = Settings::take_legacy(&mut store);
         assert_eq!(settings.launcher_font, LauncherFont::System);
-        assert!(!store.active().settings.desktop.clipboard);
+        assert_eq!(
+            store.active().settings.desktop.clipboard,
+            crate::desktop::Direction::Off
+        );
         assert!(!store.active().settings.desktop.legacy_system_font);
         store.set_active("default").unwrap();
         assert_eq!(settings.launcher_font, LauncherFont::System);

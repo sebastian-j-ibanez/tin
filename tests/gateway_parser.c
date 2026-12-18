@@ -14,6 +14,10 @@ int main(int argc, char **argv)
         freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate) &&
         !freerdp_settings_get_bool(settings, FreeRDP_AutoAcceptCertificate) &&
         !freerdp_settings_get_bool(settings, FreeRDP_IgnoreCertificate)) {
+        if (freerdp_settings_get_bool(settings, FreeRDP_RedirectClipboard))
+            printf("%u\n", freerdp_settings_get_uint32(settings, FreeRDP_ClipboardFeatureMask));
+        else
+            printf("off\n");
         const char *domain = freerdp_settings_get_string(settings, FreeRDP_GatewayDomain);
         printf("%s\n%u\n%s\n%s\n%d %d %d\n%s\n%s",
                freerdp_settings_get_string(settings, FreeRDP_GatewayHostname),

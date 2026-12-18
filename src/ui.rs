@@ -6,7 +6,7 @@ use gpui::{
 use crate::{
     Connect, CredentialsTab, DesktopTab, LauncherTab, NetworkTab, NextTab, Phase, PreviousTab,
     Save, Tin,
-    desktop::{Audio, DesktopSize},
+    desktop::{Audio, DesktopSize, Direction},
     input::TextInput,
     profiles_ui::ProfileDrag,
 };
@@ -642,11 +642,7 @@ impl Tin {
                 page.child(format!("Gateway · {}", p.gateway))
             })
             .child(route)
-            .child(if p.desktop.clipboard {
-                "Clipboard sharing on"
-            } else {
-                "Clipboard sharing off"
-            })
+            .child("Clipboard and file transfers off")
             .when(!imported.warnings.is_empty(), |page| {
                 page.child(
                     div()
@@ -774,6 +770,12 @@ impl Tin {
     fn desktop_page(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = palette(cx);
         let d = self.desktop;
+        let directions = [
+            (Direction::Off, "Off"),
+            (Direction::ToRemote, "Local to remote"),
+            (Direction::ToLocal, "Remote to local"),
+            (Direction::Both, "Both ways"),
+        ];
         let saved = self.store.active().settings.desktop;
         let (percentages, resolutions) = desktop_sizes(saved.size);
         let size_row = |label, sizes: Vec<DesktopSize>, cx: &mut Context<Self>| {
@@ -849,10 +851,19 @@ impl Tin {
                     .child(choices(
                         "Clipboard sharing",
                         d.clipboard,
-                        [(true, "Enabled"), (false, "Disabled")],
-                        |this, v, _| this.desktop.clipboard = v,
+                        directions,
+                        |this, v, _| this.desktop.set_clipboard(v),
                         cx,
-                    )),
+                    ))
+                    .when(d.clipboard != Direction::Off, |section| section
+                        .child(choices(
+                            "Files via clipboard",
+                            d.clipboard_files,
+                            directions.into_iter().filter(|(dir, _)| d.clipboard.permits(*dir)),
+                            |this, v, _| this.desktop.clipboard_files = v,
+                            cx,
+                        ))
+                        .child(note(colors, "Clipboard data can include images and formatted text. File transfers require a matching sharing direction."))),
             )
     }
 

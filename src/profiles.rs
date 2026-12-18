@@ -279,6 +279,7 @@ impl Store {
         let needs_extended = self.entries.iter().any(|entry| {
             let p = &entry.settings;
             p.gateway_options != crate::gateway::GatewayOptions::default()
+                || p.desktop.clipboard != crate::desktop::Direction::Off
                 || p.gateway_username.contains(',')
                 || p.gateway_domain.contains(',')
         });
@@ -521,6 +522,12 @@ mod tests {
         fs::write(&extended, "broken").unwrap();
         assert!(Store::load_from(&path, &legacy).is_err());
         fs::remove_file(&extended).unwrap();
+        current.entries[0].settings.desktop.clipboard = crate::desktop::Direction::ToRemote;
+        current.save_to(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(Store::load_from(&path, &legacy).unwrap(), current);
+        fs::remove_file(&extended).unwrap();
+        current.entries[0].settings.desktop.clipboard = crate::desktop::Direction::Off;
         current.entries[0].settings.gateway_username = "Surname, First".into();
         current.save_to(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
